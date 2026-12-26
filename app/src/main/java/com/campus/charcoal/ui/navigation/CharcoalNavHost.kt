@@ -1,0 +1,244 @@
+package com.campus.charcoal.ui.navigation
+
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.campus.charcoal.AppContainer
+import com.campus.charcoal.ui.screens.ChatScreen
+import com.campus.charcoal.ui.screens.ConnectionStatusScreen
+import com.campus.charcoal.ui.screens.ConversationsScreen
+import com.campus.charcoal.ui.screens.NewConversationScreen
+import com.campus.charcoal.ui.screens.OnboardingScreen
+import com.campus.charcoal.ui.screens.ProfileSetupScreen
+import com.campus.charcoal.ui.screens.SearchConversationsScreen
+import com.campus.charcoal.ui.screens.SettingsScreen
+import com.campus.charcoal.ui.screens.SplashScreen
+import com.campus.charcoal.ui.viewmodel.AppViewModel
+import com.campus.charcoal.ui.viewmodel.ChatViewModel
+import com.campus.charcoal.ui.viewmodel.ConnectionStatusViewModel
+import com.campus.charcoal.ui.viewmodel.ConversationsViewModel
+import com.campus.charcoal.ui.viewmodel.NewConversationViewModel
+import com.campus.charcoal.ui.viewmodel.SearchViewModel
+
+@Composable
+fun CharcoalNavHost(
+    container: AppContainer,
+    appViewModel: AppViewModel
+) {
+    val navController = rememberNavController()
+    val hasCompletedOnboarding by appViewModel.hasCompletedOnboarding.collectAsStateWithLifecycle()
+    val userProfile by appViewModel.userProfile.collectAsStateWithLifecycle()
+    val settings by appViewModel.settings.collectAsStateWithLifecycle()
+
+    NavHost(
+        navController = navController,
+        startDestination = Routes.SPLASH,
+        enterTransition = {
+            fadeIn(animationSpec = tween(210)) +
+                slideInHorizontally(animationSpec = tween(240)) { width -> width / 12 }
+        },
+        exitTransition = {
+            fadeOut(animationSpec = tween(160))
+        },
+        popEnterTransition = {
+            fadeIn(animationSpec = tween(190)) +
+                slideInHorizontally(animationSpec = tween(220)) { width -> -width / 16 }
+        },
+        popExitTransition = {
+            fadeOut(animationSpec = tween(180)) +
+                slideOutHorizontally(animationSpec = tween(220)) { width -> width / 10 }
+        }
+    ) {
+        composable(
+            route = Routes.SPLASH,
+            enterTransition = { fadeIn(tween(200)) },
+            exitTransition = { fadeOut(tween(260)) }
+        ) {
+            SplashScreen(
+                onFinished = {
+                    val destination = if (hasCompletedOnboarding) Routes.CONVERSATIONS else Routes.ONBOARDING
+                    navController.navigate(destination) {
+                        popUpTo(Routes.SPLASH) { inclusive = true }
+                    }
+                }
+            )
+        }
+
+        composable(Routes.ONBOARDING) {
+            OnboardingScreen(
+                onContinue = {
+                    navController.navigate(Routes.PROFILE_SETUP)
+                },
+                onSkip = {
+                    appViewModel.completeOnboarding()
+                    navController.navigate(Routes.CONVERSATIONS) {
+                        popUpTo(Routes.ONBOARDING) { inclusive = true }
+                    }
+                }
+            )
+        }
+
+        composable(Routes.PROFILE_SETUP) {
+            ProfileSetupScreen(
+                existingProfile = userProfile,
+                isEditing = false,
+                onBack = { navController.popBackStack() },
+                onSave = { name, handle, dept, note, colorIndex ->
+                    appViewModel.saveProfile(name, handle, dept, note, colorIndex)
+                    navController.navigate(Routes.CONVERSATIONS) {
+                        popUpTo(Routes.ONBOARDING) { inclusive = true }
+                    }
+                }
+            )
+        }
+
+        composable(Routes.PROFILE_EDIT) {
+            ProfileSetupScreen(
+                existingProfile = userProfile,
+                isEditing = true,
+                onBack = { navController.popBackStack() },
+                onSave = { name, handle, dept, note, colorIndex ->
+                    appViewModel.saveProfile(name, handle, dept, note, colorIndex)
+                    navController.popBackStack()
+                }
+            )
+        }
+
+        composable(Routes.CONVERSATIONS) {
+            val viewModel: ConversationsViewModel = viewModel(
+                factory = ConversationsViewModel.factory(
+                    messengerRepository = container.messengerRepository,
+                    networkStatusRepository = container.networkStatusRepository
+                )
+            )
+            val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+            ConversationsScreen(
+                uiState = uiState,
+                userProfile = userProfile,
+                compactMode = settings.compactConversations,
+                onConversationClick = { convId ->
+                    navController.navigate(Routes.chat(convId))
+                },
+                onSearchClick = {
+                    navController.navigate(Routes.SEARCH)
+                },
+                onNewConversationClick = {
+                    navController.navigate(Routes.NEW_CONVERSATION)
+                },
+                onProfileClick = {
+                    navController.navigate(Routes.PROFILE_EDIT)
+                },
+                onSettingsClick = {
+                    navController.navigate(Routes.SETTINGS)
+                },
+                onNetworkStatusClick = {
+                    navController.navigate(Routes.CONNECTION_STATUS)
+                }
+            )
+        }
+
+        composable(
+            route = Routes.CHAT,
+            arguments = listOf(navArgument("conversationId") { type = NavType.StringType })
+        ) { backStackEntry ->
+            val conversationId = backStackEntry.arguments?.getString("conversationId") ?: return@composable
+            val viewModel: ChatViewModel = viewModel(
+                key = "chat_$conversationId",
+                factory = ChatViewModel.factory(
+                    conversationId = conversationId,
+                    messengerRepository = container.messengerRepository
+                )
+            )
+            val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+            ChatScreen(
+                uiState = uiState,
+                onBack = { navController.popBackStack() },
+                onComposerTextChange = viewModel::onComposerTextChange,
+                onSend = viewModel::sendMessage,
+                onToggleEmojiBar = viewModel::toggleEmojiBar,
+                onNetworkStatusClick = {
+                    navController.navigate(Routes.CONNECTION_STATUS)
+                }
+            )
+        }
+
+        composable(Routes.NEW_CONVERSATION) {
+            val viewModel: NewConversationViewModel = viewModel(
+                factory = NewConversationViewModel.factory(container.messengerRepository)
+            )
+            val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+            NewConversationScreen(
+                uiState = uiState,
+                onQueryChange = viewModel::onQueryChange,
+                onContactClick = { contactId ->
+                    val conversationId = viewModel.startOrGetConversation(contactId)
+                    navController.navigate(Routes.chat(conversationId)) {
+                        popUpTo(Routes.NEW_CONVERSATION) { inclusive = true }
+                    }
+                },
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(Routes.SEARCH) {
+            val viewModel: SearchViewModel = viewModel(
+                factory = SearchViewModel.factory(container.messengerRepository)
+            )
+            val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+            SearchConversationsScreen(
+                uiState = uiState,
+                onQueryChange = viewModel::onQueryChange,
+                onConversationClick = { convId ->
+                    navController.navigate(Routes.chat(convId))
+                },
+                onContactClick = { contactId ->
+                    val convId = viewModel.startOrGetConversation(contactId)
+                    navController.navigate(Routes.chat(convId))
+                },
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(Routes.SETTINGS) {
+            SettingsScreen(
+                userProfile = userProfile,
+                settings = settings,
+                onBack = { navController.popBackStack() },
+                onEditProfile = { navController.navigate(Routes.PROFILE_EDIT) },
+                onNetworkStatusClick = { navController.navigate(Routes.CONNECTION_STATUS) },
+                onToggleDarkTheme = appViewModel::toggleDarkTheme,
+                onToggleCompactConversations = appViewModel::toggleCompactConversations,
+                onToggleReadReceipts = appViewModel::toggleReadReceipts,
+                onToggleRelayMessages = appViewModel::toggleRelayMessages,
+                onToggleDiscovery = appViewModel::toggleDiscovery
+            )
+        }
+
+        composable(Routes.CONNECTION_STATUS) {
+            val viewModel: ConnectionStatusViewModel = viewModel(
+                factory = ConnectionStatusViewModel.factory(container.networkStatusRepository)
+            )
+            val networkInfo by viewModel.networkInfo.collectAsStateWithLifecycle()
+
+            ConnectionStatusScreen(
+                networkInfo = networkInfo,
+                onBack = { navController.popBackStack() }
+            )
+        }
+    }
+}

@@ -1,0 +1,241 @@
+package com.campus.charcoal.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.FloatingActionButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.dp
+import com.campus.charcoal.model.UserProfile
+import com.campus.charcoal.ui.components.BrandMark
+import com.campus.charcoal.ui.components.ConnectionBadge
+import com.campus.charcoal.ui.components.ContactAvatar
+import com.campus.charcoal.ui.components.ConversationRow
+import com.campus.charcoal.ui.components.EmptyState
+import com.campus.charcoal.ui.theme.CharcoalTheme
+import com.campus.charcoal.ui.theme.Spacing
+import com.campus.charcoal.ui.viewmodel.ConversationsUiState
+
+@Composable
+fun ConversationsScreen(
+    uiState: ConversationsUiState,
+    userProfile: UserProfile,
+    compactMode: Boolean,
+    onConversationClick: (String) -> Unit,
+    onSearchClick: () -> Unit,
+    onNewConversationClick: () -> Unit,
+    onProfileClick: () -> Unit,
+    onSettingsClick: () -> Unit,
+    onNetworkStatusClick: () -> Unit
+) {
+    Scaffold(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+        containerColor = MaterialTheme.colorScheme.background,
+        floatingActionButton = {
+            FloatingActionButton(
+                onClick = onNewConversationClick,
+                shape = RoundedCornerShape(14.dp),
+                containerColor = CharcoalTheme.colors.accent,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                elevation = FloatingActionButtonDefaults.elevation(
+                    defaultElevation = 2.dp,
+                    pressedElevation = 4.dp
+                ),
+                modifier = Modifier.navigationBarsPadding()
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Edit,
+                    contentDescription = "New conversation",
+                    modifier = Modifier.size(21.dp)
+                )
+            }
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .padding(bottom = innerPadding.calculateBottomPadding())
+        ) {
+            // Clean app identity top bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(Spacing.TopBarHeight)
+                    .padding(horizontal = Spacing.ScreenHorizontal),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    BrandMark(size = 24.dp)
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "Charcoal",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconButton(onClick = onSettingsClick) {
+                        Icon(
+                            imageVector = Icons.Rounded.Settings,
+                            contentDescription = "Settings",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(100.dp))
+                            .clickable(onClick = onProfileClick)
+                            .padding(4.dp)
+                    ) {
+                        ContactAvatar(
+                            initials = userProfile.initials,
+                            colorIndex = userProfile.avatarColorIndex,
+                            size = 32.dp
+                        )
+                    }
+                }
+            }
+
+            // Quiet search bar entry + offline mesh status trigger
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Spacing.ScreenHorizontal, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(0.75.dp, CharcoalTheme.colors.divider, RoundedCornerShape(10.dp))
+                        .clickable(onClick = onSearchClick)
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = null,
+                        tint = CharcoalTheme.colors.textMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Search conversations…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = CharcoalTheme.colors.textMuted
+                    )
+                }
+
+                ConnectionBadge(
+                    state = uiState.networkInfo.meshStatus,
+                    customLabel = "Demo",
+                    modifier = Modifier.clickable(onClick = onNetworkStatusClick)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Section header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Spacing.ScreenHorizontal, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "RECENT",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CharcoalTheme.colors.textMuted
+                )
+                if (uiState.totalUnread > 0) {
+                    Text(
+                        text = "${uiState.totalUnread} unread",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CharcoalTheme.colors.accent
+                    )
+                }
+            }
+
+            HorizontalDivider(thickness = 0.5.dp, color = CharcoalTheme.colors.divider)
+
+            if (uiState.conversations.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    EmptyState(
+                        icon = Icons.Outlined.ChatBubbleOutline,
+                        title = "No conversations yet",
+                        subtitle = "Start a local chat with a campus contact. Messages remain on-device during this UI preview.",
+                        actionLabel = "New conversation",
+                        onAction = onNewConversationClick
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 96.dp)
+                ) {
+                    itemsIndexed(
+                        items = uiState.conversations,
+                        key = { _, item -> item.id }
+                    ) { index, conversation ->
+                        ConversationRow(
+                            conversation = conversation,
+                            compact = compactMode,
+                            showDivider = index < uiState.conversations.lastIndex,
+                            onClick = { onConversationClick(conversation.id) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
