@@ -21,10 +21,12 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE id = :messageId LIMIT 1")
     suspend fun getById(messageId: String): MessageEntity?
 
-    /**
-     * Inserts a message only if its unique ID does not already exist.
-     * Returns -1L when a duplicate message ID is ignored by SQLite.
-     */
+    @Query("SELECT imageLocalPath FROM messages WHERE conversationId = :conversationId AND imageLocalPath IS NOT NULL")
+    suspend fun getImagePathsForConversation(conversationId: String): List<String>
+
+    @Query("SELECT COUNT(*) FROM messages WHERE imageLocalPath = :path")
+    suspend fun countByImageLocalPath(path: String): Int
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(message: MessageEntity): Long
 
@@ -51,10 +53,6 @@ interface MessageDao {
     )
     suspend fun countOutgoingByStatus(conversationId: String, statuses: List<String>): Int
 
-    /**
-     * Marks any in-flight messages interrupted by an app crash/restart as FAILED
-     * so they never hang forever in Pending or Sending state.
-     */
     @Query(
         """
         UPDATE messages
@@ -71,6 +69,9 @@ interface MessageDao {
 
     @Query("SELECT MAX(timestampMillis) FROM messages WHERE conversationId = :conversationId")
     suspend fun getMaxTimestampForConversation(conversationId: String): Long?
+
+    @Query("DELETE FROM messages WHERE conversationId = :conversationId")
+    suspend fun deleteForConversation(conversationId: String)
 
     @Query("DELETE FROM messages")
     suspend fun deleteAll()

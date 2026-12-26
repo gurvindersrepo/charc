@@ -15,7 +15,7 @@ interface OfflineTransport {
 
     fun setIncomingMessageHandler(handler: suspend (TransportMessage) -> IncomingPersistResult)
     fun setIncomingImageHandler(handler: suspend (TransportImageMessage) -> IncomingPersistResult) {}
-    fun setIncomingReactionHandler(handler: suspend (TransportReaction) -> Unit) {}
+    fun setIncomingReactionHandler(handler: suspend (TransportReaction) -> IncomingPersistResult) {}
     fun setIncomingAvatarMetaHandler(handler: suspend (TransportAvatarMeta) -> Boolean) {}
     fun setIncomingAvatarReceivedHandler(handler: suspend (TransportAvatarReceived) -> Unit) {}
     fun setLocalAvatarProvider(provider: () -> TransportImageMessage?) {}

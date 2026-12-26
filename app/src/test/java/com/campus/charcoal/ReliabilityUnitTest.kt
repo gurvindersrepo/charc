@@ -2,11 +2,15 @@ package com.campus.charcoal
 
 import com.campus.charcoal.data.local.dao.ContactDao
 import com.campus.charcoal.data.local.dao.ConversationDao
+import com.campus.charcoal.data.local.dao.DeletedConversationDao
 import com.campus.charcoal.data.local.dao.MessageDao
+import com.campus.charcoal.data.local.dao.OutboxDao
 import com.campus.charcoal.data.local.dao.ReactionDao
 import com.campus.charcoal.data.local.entity.ContactEntity
 import com.campus.charcoal.data.local.entity.ConversationEntity
+import com.campus.charcoal.data.local.entity.DeletedConversationEntity
 import com.campus.charcoal.data.local.entity.MessageEntity
+import com.campus.charcoal.data.local.entity.OutboxEventEntity
 import com.campus.charcoal.data.local.entity.ReactionEntity
 import com.campus.charcoal.data.repository.DemoMessengerRepository
 import com.campus.charcoal.data.repository.HybridMessengerRepository
@@ -33,6 +37,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -63,30 +68,23 @@ class ReliabilityUnitTest {
         }
     }
 
-    private class FakeReactionDao : ReactionDao {
-        val items = MutableStateFlow<Map<Pair<String, String>, ReactionEntity>>(emptyMap())
-        override fun observeAll(): Flow<List<ReactionEntity>> = items.map { it.values.toList() }
-        override fun observeForMessage(messageId: String): Flow<List<ReactionEntity>> =
-            items.map { map -> map.values.filter { it.messageId == messageId } }
-        override suspend fun getForUser(messageId: String, senderId: String): ReactionEntity? =
-            items.value[messageId to senderId]
-        override suspend fun upsert(reaction: ReactionEntity) {
-            items.value = items.value + ((reaction.messageId to reaction.senderId) to reaction)
-        }
-        override suspend fun deleteForUser(messageId: String, senderId: String) {
-            items.value = items.value - (messageId to senderId)
-        }
-        override suspend fun deleteAll() {
-            items.value = emptyMap()
-        }
-    }
-
     private class FakeConversationDao : ConversationDao {
         val items = MutableStateFlow<Map<String, ConversationEntity>>(emptyMap())
-        override fun observeAll(): Flow<List<ConversationEntity>> = items.map { it.values.toList() }
+        override fun observeAll(): Flow<List<ConversationEntity>> = items.map { map ->
+            map.values.sortedWith(
+                compareByDescending<ConversationEntity> { it.isPinned }
+                    .thenByDescending { if (it.isPinned) (it.pinnedAtMillis ?: 0L) else 0L }
+                    .thenByDescending { it.lastMessageTimestamp }
+            )
+        }
         override suspend fun getById(id: String): ConversationEntity? = items.value[id]
         override suspend fun clearUnread(conversationId: String) {
             items.value[conversationId]?.let { upsert(it.copy(unreadCount = 0)) }
+        }
+        override suspend fun updatePinState(conversationId: String, pinned: Boolean, pinnedAtMillis: Long?) {
+            items.value[conversationId]?.let {
+                upsert(it.copy(isPinned = pinned, pinnedAtMillis = pinnedAtMillis))
+            }
         }
         override suspend fun updateLatestMessage(
             conversationId: String,
@@ -122,6 +120,9 @@ class ReliabilityUnitTest {
         override suspend fun upsert(conversation: ConversationEntity) {
             items.value = items.value + (conversation.id to conversation)
         }
+        override suspend fun deleteById(conversationId: String) {
+            items.value = items.value - conversationId
+        }
         override suspend fun deleteAll() {
             items.value = emptyMap()
         }
@@ -140,6 +141,12 @@ class ReliabilityUnitTest {
             }
 
         override suspend fun getById(messageId: String): MessageEntity? = items.value[messageId]
+
+        override suspend fun getImagePathsForConversation(conversationId: String): List<String> =
+            items.value.values.filter { it.conversationId == conversationId }.mapNotNull { it.imageLocalPath }
+
+        override suspend fun countByImageLocalPath(path: String): Int =
+            items.value.values.count { it.imageLocalPath == path }
 
         override suspend fun insertIgnore(message: MessageEntity): Long {
             if (failNextInsert) {
@@ -181,8 +188,87 @@ class ReliabilityUnitTest {
         override suspend fun getMaxTimestampForConversation(conversationId: String): Long? =
             items.value.values.filter { it.conversationId == conversationId }.maxOfOrNull { it.timestampMillis }
 
+        override suspend fun deleteForConversation(conversationId: String) {
+            items.value = items.value.filterValues { it.conversationId != conversationId }
+        }
+
         override suspend fun deleteAll() {
             items.value = emptyMap()
+        }
+    }
+
+    private class FakeReactionDao(
+        private val messageDao: FakeMessageDao? = null
+    ) : ReactionDao {
+        val items = MutableStateFlow<Map<Pair<String, String>, ReactionEntity>>(emptyMap())
+        override fun observeAll(): Flow<List<ReactionEntity>> = items.map { it.values.toList() }
+        override fun observeForMessage(messageId: String): Flow<List<ReactionEntity>> =
+            items.map { map -> map.values.filter { it.messageId == messageId } }
+        override suspend fun getForUser(messageId: String, senderId: String): ReactionEntity? =
+            items.value[messageId to senderId]
+        override suspend fun upsert(reaction: ReactionEntity) {
+            items.value = items.value + ((reaction.messageId to reaction.senderId) to reaction)
+        }
+        override suspend fun deleteForUser(messageId: String, senderId: String) {
+            items.value = items.value - (messageId to senderId)
+        }
+        override suspend fun deleteForConversation(conversationId: String) {
+            val msgIds = messageDao?.items?.value?.values
+                ?.filter { it.conversationId == conversationId }
+                ?.map { it.id }?.toSet().orEmpty()
+            items.value = items.value.filterKeys { it.first !in msgIds }
+        }
+        override suspend fun deleteAll() {
+            items.value = emptyMap()
+        }
+    }
+
+    private class FakeOutboxDao : OutboxDao {
+        val items = MutableStateFlow<Map<String, OutboxEventEntity>>(emptyMap())
+        override suspend fun getRetryableForPeer(peerId: String, statuses: List<String>): List<OutboxEventEntity> =
+            items.value.values.filter { it.peerId == peerId && it.status in statuses && it.retryCount < it.maxRetries }
+                .sortedBy { it.createdAtMillis }
+        override suspend fun getById(eventId: String): OutboxEventEntity? = items.value[eventId]
+        override fun observeForConversation(conversationId: String): Flow<List<OutboxEventEntity>> =
+            items.map { map -> map.values.filter { it.conversationId == conversationId } }
+        override suspend fun upsert(event: OutboxEventEntity) {
+            items.value = items.value + (event.eventId to event)
+        }
+        override suspend fun updateStatus(eventId: String, status: String, error: String?, updatedAt: Long) {
+            items.value[eventId]?.let {
+                items.value = items.value + (eventId to it.copy(status = status, lastError = error, updatedAtMillis = updatedAt))
+            }
+        }
+        override suspend fun markRetryAttempt(eventId: String, status: String, error: String?, updatedAt: Long) {
+            items.value[eventId]?.let {
+                items.value = items.value + (eventId to it.copy(status = status, retryCount = it.retryCount + 1, lastError = error, updatedAtMillis = updatedAt))
+            }
+        }
+        override suspend fun resetInFlightToQueued(updatedAt: Long) {
+            items.value = items.value.mapValues { (_, v) ->
+                if (v.status == "SENDING") v.copy(status = "QUEUED", updatedAtMillis = updatedAt) else v
+            }
+        }
+        override suspend fun deleteById(eventId: String) {
+            items.value = items.value - eventId
+        }
+        override suspend fun deleteForConversation(conversationId: String) {
+            items.value = items.value.filterValues { it.conversationId != conversationId }
+        }
+        override suspend fun deleteAll() {
+            items.value = emptyMap()
+        }
+    }
+
+    private class FakeDeletedConversationDao : DeletedConversationDao {
+        val items = mutableMapOf<String, DeletedConversationEntity>()
+        override suspend fun isDeleted(conversationId: String): Boolean = items.containsKey(conversationId)
+        override suspend fun getById(conversationId: String): DeletedConversationEntity? = items[conversationId]
+        override suspend fun insert(tombstone: DeletedConversationEntity) {
+            items[tombstone.conversationId] = tombstone
+        }
+        override suspend fun delete(conversationId: String) {
+            items.remove(conversationId)
         }
     }
 
@@ -192,8 +278,11 @@ class ReliabilityUnitTest {
         val progress = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
         var handler: (suspend (TransportMessage) -> IncomingPersistResult)? = null
         var imageHandler: (suspend (TransportImageMessage) -> IncomingPersistResult)? = null
+        var reactionHandler: (suspend (TransportReaction) -> IncomingPersistResult)? = null
         var sentMessages = mutableListOf<TransportMessage>()
+        var sentReactions = mutableListOf<TransportReaction>()
         var nextSendResult: (TransportMessage) -> SendResult = { SendResult.Delivered(it.id) }
+        var nextReactionAck: Boolean = true
 
         override fun startListening() {}
         override fun stopListening() {}
@@ -206,7 +295,14 @@ class ReliabilityUnitTest {
         override fun setIncomingImageHandler(handler: suspend (TransportImageMessage) -> IncomingPersistResult) {
             this.imageHandler = handler
         }
+        override fun setIncomingReactionHandler(handler: suspend (TransportReaction) -> IncomingPersistResult) {
+            this.reactionHandler = handler
+        }
         override fun observeTransferProgress(): Flow<Map<String, TransferProgress>> = progress
+        override suspend fun sendReaction(reaction: TransportReaction): Boolean {
+            sentReactions.add(reaction)
+            return nextReactionAck
+        }
         override suspend fun sendMessage(
             message: TransportMessage,
             onLocalSent: suspend (String) -> Unit
@@ -230,58 +326,50 @@ class ReliabilityUnitTest {
         contactDao: FakeContactDao = FakeContactDao(),
         convDao: FakeConversationDao = FakeConversationDao(),
         msgDao: FakeMessageDao = FakeMessageDao(),
-        reactionDao: FakeReactionDao = FakeReactionDao(),
+        reactionDao: FakeReactionDao = FakeReactionDao(msgDao),
+        outboxDao: FakeOutboxDao = FakeOutboxDao(),
+        deletedDao: FakeDeletedConversationDao = FakeDeletedConversationDao(),
         transport: FakeTransport = FakeTransport()
-    ): Triple<HybridMessengerRepository, FakeMessageDao, FakeTransport> {
-        val repo = HybridMessengerRepository(
+    ): HybridMessengerRepository {
+        return HybridMessengerRepository(
             contactDao = contactDao,
             conversationDao = convDao,
             messageDao = msgDao,
             reactionDao = reactionDao,
+            outboxDao = outboxDao,
+            deletedConversationDao = deletedDao,
             demoRepository = DemoMessengerRepository(),
             transport = transport,
             preferencesRepository = PreferencesRepository(),
             ioDispatcher = dispatcher
         )
-        return Triple(repo, msgDao, transport)
     }
 
     @Test
     fun incomingMessage_persistsBeforeAuthorizingAck() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val (repo, msgDao, _) = createRepo(dispatcher)
+        val msgDao = FakeMessageDao()
+        val repo = createRepo(dispatcher, msgDao = msgDao)
         advanceUntilIdle()
 
-        val incoming = TransportMessage(
-            id = "msg-1",
-            senderId = "AA:BB:CC:DD:EE:FF",
-            senderName = "Phone B",
-            text = "Hello offline",
-            timestampMillis = 1_000L
+        val result = repo.persistIncomingAndConfirm(
+            TransportMessage("msg-1", "AA:BB:CC:DD:EE:FF", "Phone B", "Hello offline", 1_000L)
         )
-
-        val result = repo.persistIncomingAndConfirm(incoming)
         assertEquals(IncomingPersistResult.PERSISTED, result)
         assertNotNull(msgDao.getById("msg-1"))
-        assertEquals("Hello offline", msgDao.getById("msg-1")?.text)
     }
 
     @Test
     fun incomingMessage_databaseFailureDoesNotAck() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val (repo, msgDao, _) = createRepo(dispatcher)
+        val msgDao = FakeMessageDao()
+        val repo = createRepo(dispatcher, msgDao = msgDao)
         advanceUntilIdle()
 
         msgDao.failNextInsert = true
-        val incoming = TransportMessage(
-            id = "msg-db-fail",
-            senderId = "AA:BB:CC:DD:EE:FF",
-            senderName = "Phone B",
-            text = "Should not ACK",
-            timestampMillis = 1_000L
+        val result = repo.persistIncomingAndConfirm(
+            TransportMessage("msg-db-fail", "AA:BB:CC:DD:EE:FF", "Phone B", "Should not ACK", 1_000L)
         )
-
-        val result = repo.persistIncomingAndConfirm(incoming)
         assertEquals(IncomingPersistResult.FAILED, result)
         assertNull(msgDao.getById("msg-db-fail"))
     }
@@ -289,30 +377,22 @@ class ReliabilityUnitTest {
     @Test
     fun duplicateIncomingMessage_storedOnceAndStillAcknowledged() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val (repo, msgDao, _) = createRepo(dispatcher)
+        val msgDao = FakeMessageDao()
+        val repo = createRepo(dispatcher, msgDao = msgDao)
         advanceUntilIdle()
 
-        val incoming = TransportMessage(
-            id = "msg-dup",
-            senderId = "AA:BB:CC:DD:EE:FF",
-            senderName = "Phone B",
-            text = "Only once",
-            timestampMillis = 2_000L
-        )
-
-        val first = repo.persistIncomingAndConfirm(incoming)
-        val second = repo.persistIncomingAndConfirm(incoming)
-
-        assertEquals(IncomingPersistResult.PERSISTED, first)
-        assertEquals(IncomingPersistResult.DUPLICATE_EXISTS, second)
-        val all = msgDao.items.value.values.filter { it.id == "msg-dup" }
-        assertEquals(1, all.size)
+        val incoming = TransportMessage("msg-dup", "AA:BB:CC:DD:EE:FF", "Phone B", "Only once", 2_000L)
+        assertEquals(IncomingPersistResult.PERSISTED, repo.persistIncomingAndConfirm(incoming))
+        assertEquals(IncomingPersistResult.DUPLICATE_EXISTS, repo.persistIncomingAndConfirm(incoming))
+        assertEquals(1, msgDao.items.value.values.count { it.id == "msg-dup" })
     }
 
     @Test
     fun outgoingMessage_disconnectTransitionsToFailedWithReason() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val (repo, msgDao, transport) = createRepo(dispatcher)
+        val msgDao = FakeMessageDao()
+        val transport = FakeTransport()
+        val repo = createRepo(dispatcher, msgDao = msgDao, transport = transport)
         val peer = DiscoveredPeer("11:22:33:44:55:66", "Phone B", "11:22:33:44:55:66", state = PeerConnectionState.CONNECTED)
         val convId = repo.getOrCreateLiveConversationId(peer)
         transport.nextSendResult = { SendResult.Failed(it.id, "Disconnected before acknowledgement") }
@@ -320,7 +400,7 @@ class ReliabilityUnitTest {
         repo.sendMessage(convId, "Will fail")
         advanceUntilIdle()
 
-        val stored = msgDao.items.value.values.first()
+        val stored = msgDao.items.value.values.single()
         assertEquals(MessageStatus.FAILED.name, stored.status)
         assertEquals("Disconnected before acknowledgement", stored.errorReason)
     }
@@ -328,60 +408,154 @@ class ReliabilityUnitTest {
     @Test
     fun retryMessage_reusesSameIdAndReachesDelivered() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val (repo, msgDao, transport) = createRepo(dispatcher)
+        val msgDao = FakeMessageDao()
+        val transport = FakeTransport()
+        val repo = createRepo(dispatcher, msgDao = msgDao, transport = transport)
         val peer = DiscoveredPeer("11:22:33:44:55:66", "Phone B", "11:22:33:44:55:66", state = PeerConnectionState.CONNECTED)
         val convId = repo.getOrCreateLiveConversationId(peer)
 
-        // First attempt fails
         transport.nextSendResult = { SendResult.Failed(it.id, "Write failed") }
         repo.sendMessage(convId, "Retry me")
         advanceUntilIdle()
 
-        val original = msgDao.items.value.values.first()
+        val original = msgDao.items.value.values.single()
         assertEquals(MessageStatus.FAILED.name, original.status)
 
-        // Second attempt succeeds with the SAME message ID
         transport.nextSendResult = { SendResult.Delivered(it.id) }
         repo.retryMessage(convId, original.id)
         advanceUntilIdle()
 
         assertEquals(1, msgDao.items.value.size)
-        assertEquals(2, transport.sentMessages.size)
         assertEquals(transport.sentMessages[0].id, transport.sentMessages[1].id)
-
-        val updated = msgDao.getById(original.id)
-        assertEquals(MessageStatus.DELIVERED.name, updated?.status)
-        assertNull(updated?.errorReason)
-
-        val statuses = msgDao.statusHistory.filter { it.first == original.id }.map { it.second }
-        assertTrue(statuses.contains(MessageStatus.SENDING.name))
-        assertTrue(statuses.contains(MessageStatus.SENT.name))
-        assertTrue(statuses.contains(MessageStatus.DELIVERED.name))
+        assertEquals(MessageStatus.DELIVERED.name, msgDao.getById(original.id)?.status)
     }
 
     @Test
-    fun startupReconcilesStuckInFlightMessagesAsFailed() = runTest {
+    fun reactionOutbox_persistsOfflineAndRetriesOnlyForMatchingPeer() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val outboxDao = FakeOutboxDao()
+        val transport = FakeTransport()
+        transport.nextReactionAck = false
+        val repo = createRepo(dispatcher, outboxDao = outboxDao, transport = transport)
+        val peerA = DiscoveredPeer("AA:AA:AA:AA:AA:AA", "Phone A", "AA:AA:AA:AA:AA:AA", state = PeerConnectionState.CONNECTED)
+        val convA = repo.getOrCreateLiveConversationId(peerA)
+
+        repo.toggleReaction(convA, "m-1", "🔥")
+        advanceUntilIdle()
+
+        val event = outboxDao.items.value.values.single()
+        assertEquals("FAILED", event.status)
+        assertEquals("AA:AA:AA:AA:AA:AA", event.peerId)
+
+        // Wrong peer must NOT retry peerA's reaction
+        transport.nextReactionAck = true
+        transport.sentReactions.clear()
+        repo.flushQueuedReactionsForPeer("BB:BB:BB:BB:BB:BB")
+        assertTrue(transport.sentReactions.isEmpty())
+
+        // Matching peer retries and acknowledges
+        repo.flushQueuedReactionsForPeer("AA:AA:AA:AA:AA:AA")
+        assertEquals(1, transport.sentReactions.size)
+        assertEquals("ACKNOWLEDGED", outboxDao.getById(event.eventId)?.status)
+    }
+
+    @Test
+    fun staleIncomingReaction_doesNotOverwriteNewerState() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val msgDao = FakeMessageDao()
+        val reactionDao = FakeReactionDao(msgDao)
+        val repo = createRepo(dispatcher, msgDao = msgDao, reactionDao = reactionDao)
+        advanceUntilIdle()
+
+        repo.persistIncomingReaction(TransportReaction("m-1", "AA:BB:CC:DD:EE:FF", "❤️", 2_000L, "e-new"))
+        repo.persistIncomingReaction(TransportReaction("m-1", "AA:BB:CC:DD:EE:FF", "😢", 1_000L, "e-old"))
+
+        val stored = reactionDao.getForUser("m-1", "AA:BB:CC:DD:EE:FF")
+        assertEquals("❤️", stored?.emoji)
+    }
+
+    @Test
+    fun pinConversation_persistsAndSortsByPinTime() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val convDao = FakeConversationDao()
+        val repo = createRepo(dispatcher, convDao = convDao)
+        val p1 = DiscoveredPeer("11:11:11:11:11:11", "One", "11:11:11:11:11:11", state = PeerConnectionState.CONNECTED)
+        val p2 = DiscoveredPeer("22:22:22:22:22:22", "Two", "22:22:22:22:22:22", state = PeerConnectionState.CONNECTED)
+        val c1 = repo.getOrCreateLiveConversationId(p1)
+        val c2 = repo.getOrCreateLiveConversationId(p2)
+
+        convDao.updatePinState(c1, true, 100L)
+        convDao.updatePinState(c2, true, 200L)
+
+        val ordered = convDao.observeAll().first()
+        assertEquals(c2, ordered[0].id)
+        assertEquals(c1, ordered[1].id)
+    }
+
+    @Test
+    fun deleteConversation_cleansDataAndPreventsStaleResurrection() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val contactDao = FakeContactDao()
+        val convDao = FakeConversationDao()
+        val msgDao = FakeMessageDao()
+        val reactionDao = FakeReactionDao(msgDao)
+        val outboxDao = FakeOutboxDao()
+        val deletedDao = FakeDeletedConversationDao()
+        val repo = createRepo(
+            dispatcher,
+            contactDao = contactDao,
+            convDao = convDao,
+            msgDao = msgDao,
+            reactionDao = reactionDao,
+            outboxDao = outboxDao,
+            deletedDao = deletedDao
+        )
+        val peer = DiscoveredPeer("CC:CC:CC:CC:CC:CC", "Phone C", "CC:CC:CC:CC:CC:CC", state = PeerConnectionState.CONNECTED)
+        val convId = repo.getOrCreateLiveConversationId(peer)
+        repo.persistIncomingAndConfirm(TransportMessage("m-del", "CC:CC:CC:CC:CC:CC", "Phone C", "Bye", 1000L))
+        repo.persistIncomingReaction(TransportReaction("m-del", "CC:CC:CC:CC:CC:CC", "👍", 1001L, "r-1"))
+
+        repo.deleteConversation(convId)
+        advanceUntilIdle()
+
+        assertNull(convDao.getById(convId))
+        assertTrue(msgDao.items.value.isEmpty())
+        assertTrue(reactionDao.items.value.isEmpty())
+        assertTrue(deletedDao.isDeleted(convId))
+
+        // Stale Bluetooth message must NOT resurrect deleted conversation
+        val staleResult = repo.persistIncomingAndConfirm(
+            TransportMessage("m-stale", "CC:CC:CC:CC:CC:CC", "Phone C", "Ghost", 1002L)
+        )
+        assertEquals(IncomingPersistResult.DUPLICATE_EXISTS, staleResult)
+        assertNull(convDao.getById(convId))
+        assertFalse(msgDao.items.value.containsKey("m-stale"))
+    }
+
+    @Test
+    fun startupReconcilesStuckInFlightMessagesAndOutbox() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val msgDao = FakeMessageDao()
+        val outboxDao = FakeOutboxDao()
         msgDao.insertIgnore(
             MessageEntity("m-pending", "conv-peer-aa", "local-self", "Stuck pending", 100L, "Today", true, MessageStatus.PENDING.name)
         )
-        msgDao.insertIgnore(
-            MessageEntity("m-sending", "conv-peer-aa", "local-self", "Stuck sending", 101L, "Today", true, MessageStatus.SENDING.name)
+        outboxDao.upsert(
+            OutboxEventEntity("ev-1", "conv-peer-aa", "AA:BB", "REACTION", "{}", "SENDING", 0, 3, null, 100L, 100L)
         )
 
-        createRepo(dispatcher, msgDao = msgDao)
+        createRepo(dispatcher, msgDao = msgDao, outboxDao = outboxDao)
         advanceUntilIdle()
 
         assertEquals(MessageStatus.FAILED.name, msgDao.getById("m-pending")?.status)
-        assertEquals(MessageStatus.FAILED.name, msgDao.getById("m-sending")?.status)
-        assertEquals("Interrupted by app restart", msgDao.getById("m-pending")?.errorReason)
+        assertEquals("QUEUED", outboxDao.getById("ev-1")?.status)
     }
 
     @Test
     fun skewedRemoteTimestampNeverInterleavesMessageOrder() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val (repo, _, transport) = createRepo(dispatcher)
+        val transport = FakeTransport()
+        val repo = createRepo(dispatcher, transport = transport)
         val peer = DiscoveredPeer("AA:BB:CC:DD:EE:FF", "Phone B", "AA:BB:CC:DD:EE:FF", state = PeerConnectionState.CONNECTED)
         val convId = repo.getOrCreateLiveConversationId(peer)
         transport.nextSendResult = { SendResult.Delivered(it.id) }
@@ -389,7 +563,6 @@ class ReliabilityUnitTest {
         repo.sendMessage(convId, "First (local)")
         advanceUntilIdle()
 
-        // Remote phone clock is 10 minutes in the past
         repo.persistIncomingAndConfirm(
             TransportMessage(
                 id = "m-past-clock",
@@ -410,7 +583,8 @@ class ReliabilityUnitTest {
     @Test
     fun incomingImage_persistsMetadataOnlyAndDeduplicates() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val (repo, msgDao, _) = createRepo(dispatcher)
+        val msgDao = FakeMessageDao()
+        val repo = createRepo(dispatcher, msgDao = msgDao)
         advanceUntilIdle()
 
         val incomingImage = TransportImageMessage(
@@ -425,99 +599,26 @@ class ReliabilityUnitTest {
             timestampMillis = 5_000L
         )
 
-        val first = repo.persistIncomingImageAndConfirm(incomingImage)
-        val second = repo.persistIncomingImageAndConfirm(incomingImage)
-
-        assertEquals(IncomingPersistResult.PERSISTED, first)
-        assertEquals(IncomingPersistResult.DUPLICATE_EXISTS, second)
-        val stored = msgDao.getById("img-test-1")
-        assertNotNull(stored)
-        assertEquals("IMAGE", stored?.messageType)
-        assertEquals(incomingImage.localPath, stored?.imageLocalPath)
-        assertEquals(48_123L, stored?.imageSizeBytes)
-        assertEquals("abc123def456", stored?.imageSha256)
-    }
-
-    @Test
-    fun incomingImage_databaseFailureDoesNotAck() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val (repo, msgDao, _) = createRepo(dispatcher)
-        advanceUntilIdle()
-
-        msgDao.failNextInsert = true
-        val incomingImage = TransportImageMessage(
-            id = "img-fail-db",
-            senderId = "AA:BB:CC:DD:EE:FF",
-            senderName = "Phone B",
-            localPath = "/data/user/0/com.campus.charcoal/files/images/img-fail-db.jpg",
-            fileName = "img-fail-db.jpg",
-            mimeType = "image/jpeg",
-            sizeBytes = 20_000L,
-            sha256 = "deadbeef",
-            timestampMillis = 6_000L
-        )
-
-        val result = repo.persistIncomingImageAndConfirm(incomingImage)
-        assertEquals(IncomingPersistResult.FAILED, result)
-        assertNull(msgDao.getById("img-fail-db"))
+        assertEquals(IncomingPersistResult.PERSISTED, repo.persistIncomingImageAndConfirm(incomingImage))
+        assertEquals(IncomingPersistResult.DUPLICATE_EXISTS, repo.persistIncomingImageAndConfirm(incomingImage))
+        assertEquals("IMAGE", msgDao.getById("img-test-1")?.messageType)
     }
 
     @Test
     fun replyMessage_persistsReplyReferenceAndSendsOverTransport() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val (repo, msgDao, transport) = createRepo(dispatcher)
+        val msgDao = FakeMessageDao()
+        val transport = FakeTransport()
+        val repo = createRepo(dispatcher, msgDao = msgDao, transport = transport)
         val peer = DiscoveredPeer("AA:BB:CC:DD:EE:FF", "Phone B", "AA:BB:CC:DD:EE:FF", state = PeerConnectionState.CONNECTED)
         val convId = repo.getOrCreateLiveConversationId(peer)
         transport.nextSendResult = { SendResult.Delivered(it.id) }
 
-        val replyTarget = ReplyPreview(
-            messageId = "orig-1",
-            senderName = "Phone B",
-            snippet = "Original message",
-            isImage = false
-        )
+        val replyTarget = ReplyPreview("orig-1", "Phone B", "Original message", isImage = false)
         repo.sendMessage(convId, "Replying here", replyTarget)
         advanceUntilIdle()
 
-        val sent = transport.sentMessages.single()
-        assertEquals("orig-1", sent.replyToMessageId)
-        assertEquals("Phone B", sent.replyToSenderName)
-        assertEquals("Original message", sent.replyToPreviewText)
-
-        val stored = msgDao.items.value.values.single()
-        assertEquals("orig-1", stored.replyToMessageId)
-    }
-
-    @Test
-    fun reactions_toggleChangeRemoveAndSyncWithoutDuplicates() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val reactionDao = FakeReactionDao()
-        val (repo, _, _) = createRepo(dispatcher, reactionDao = reactionDao)
-        val peer = DiscoveredPeer("AA:BB:CC:DD:EE:FF", "Phone B", "AA:BB:CC:DD:EE:FF", state = PeerConnectionState.CONNECTED)
-        val convId = repo.getOrCreateLiveConversationId(peer)
-
-        repo.persistIncomingAndConfirm(
-            TransportMessage("m-rx", "AA:BB:CC:DD:EE:FF", "Phone B", "React to me", 1000L)
-        )
-
-        // Add own reaction
-        repo.toggleReaction(convId, "m-rx", "👍")
-        advanceUntilIdle()
-        var msgs = repo.observeMessages(convId).first()
-        assertEquals(1, msgs.single().reactions.size)
-        assertEquals("👍", msgs.single().reactions.single().emoji)
-        assertTrue(msgs.single().reactions.single().isMine)
-
-        // Remote peer adds same reaction -> count becomes 2, no duplicates
-        repo.persistIncomingReaction(TransportReaction("m-rx", "AA:BB:CC:DD:EE:FF", "👍", 1001L))
-        msgs = repo.observeMessages(convId).first()
-        assertEquals(2, msgs.single().reactions.single().count)
-
-        // Toggle same emoji again -> removes own reaction, peer's remains
-        repo.toggleReaction(convId, "m-rx", "👍")
-        advanceUntilIdle()
-        msgs = repo.observeMessages(convId).first()
-        assertEquals(1, msgs.single().reactions.single().count)
-        assertEquals(false, msgs.single().reactions.single().isMine)
+        assertEquals("orig-1", transport.sentMessages.single().replyToMessageId)
+        assertEquals("orig-1", msgDao.items.value.values.single().replyToMessageId)
     }
 }

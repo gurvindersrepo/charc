@@ -22,6 +22,8 @@ interface MessengerRepository {
     fun toggleReaction(conversationId: String, messageId: String, emoji: String) {}
     fun cancelTransfer(messageId: String) {}
     fun retryMessage(conversationId: String, messageId: String) {}
+    fun togglePinConversation(conversationId: String) {}
+    fun deleteConversation(conversationId: String) {}
     fun markConversationRead(conversationId: String)
     suspend fun startOrGetConversation(contactId: String): Conversation
     fun clearAllConversations()

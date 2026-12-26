@@ -37,6 +37,14 @@ class ConversationsViewModel(
             initialValue = ConversationsUiState(networkInfo = networkStatusRepository.networkInfo.value)
         )
 
+    fun togglePin(conversationId: String) {
+        messengerRepository.togglePinConversation(conversationId)
+    }
+
+    fun deleteConversation(conversationId: String) {
+        messengerRepository.deleteConversation(conversationId)
+    }
+
     fun clearAll() {
         messengerRepository.clearAllConversations()
     }

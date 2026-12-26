@@ -24,6 +24,9 @@ interface ReactionDao {
     @Query("DELETE FROM reactions WHERE messageId = :messageId AND senderId = :senderId")
     suspend fun deleteForUser(messageId: String, senderId: String)
 
+    @Query("DELETE FROM reactions WHERE messageId IN (SELECT id FROM messages WHERE conversationId = :conversationId)")
+    suspend fun deleteForConversation(conversationId: String)
+
     @Query("DELETE FROM reactions")
     suspend fun deleteAll()
 }

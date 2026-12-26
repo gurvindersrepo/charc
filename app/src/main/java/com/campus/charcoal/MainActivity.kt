@@ -20,6 +20,7 @@ class MainActivity : ComponentActivity() {
         container.offlineTransport.refreshEnvironment()
         if (com.campus.charcoal.data.transport.BluetoothPermissions.hasConnectPermission(this)) {
             container.offlineTransport.startListening()
+            com.campus.charcoal.data.transport.CharcoalConnectionService.startIfPermitted(this)
         }
     }
 

@@ -49,7 +49,8 @@ data class TransportReaction(
     val messageId: String,
     val senderId: String,
     val emoji: String, // Empty string means remove reaction
-    val timestampMillis: Long
+    val timestampMillis: Long,
+    val eventId: String = ""
 )
 
 data class TransportAvatarMeta(

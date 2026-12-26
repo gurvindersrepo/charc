@@ -143,6 +143,8 @@ fun CharcoalNavHost(
                 onConversationClick = { convId ->
                     navController.navigate(Routes.chat(convId))
                 },
+                onTogglePin = viewModel::togglePin,
+                onDeleteConversation = viewModel::deleteConversation,
                 onSearchClick = {
                     navController.navigate(Routes.SEARCH)
                 },

@@ -79,7 +79,7 @@ class BluetoothRfcommTransport(
     private var incomingImageHandler: (suspend (TransportImageMessage) -> IncomingPersistResult)? = null
 
     @Volatile
-    private var incomingReactionHandler: (suspend (TransportReaction) -> Unit)? = null
+    private var incomingReactionHandler: (suspend (TransportReaction) -> IncomingPersistResult)? = null
 
     @Volatile
     private var incomingAvatarMetaHandler: (suspend (TransportAvatarMeta) -> Boolean)? = null
@@ -213,7 +213,7 @@ class BluetoothRfcommTransport(
         incomingImageHandler = handler
     }
 
-    override fun setIncomingReactionHandler(handler: suspend (TransportReaction) -> Unit) {
+    override fun setIncomingReactionHandler(handler: suspend (TransportReaction) -> IncomingPersistResult) {
         incomingReactionHandler = handler
     }
 
@@ -245,16 +245,31 @@ class BluetoothRfcommTransport(
     }
 
     override suspend fun sendReaction(reaction: TransportReaction): Boolean = withContext(Dispatchers.IO) {
+        val connectedPeer = _status.value.connectedPeer ?: return@withContext false
         if (activeSocket == null || dataOut == null) return@withContext false
-        sendJsonFrame(
+        val eventId = reaction.eventId.ifBlank { "rx-${reaction.messageId}-${reaction.timestampMillis}" }
+
+        val ackDeferred = CompletableDeferred<Boolean>()
+        pendingAcks[eventId] = PendingAck(peerId = connectedPeer.id, deferred = ackDeferred)
+
+        val sent = sendJsonFrame(
             JSONObject()
                 .put("type", JSON_TYPE_REACTION)
+                .put("eventId", eventId)
                 .put("messageId", reaction.messageId)
                 .put("senderId", reaction.senderId)
                 .put("emoji", reaction.emoji)
                 .put("ts", reaction.timestampMillis)
                 .toString()
         )
+        if (!sent) {
+            pendingAcks.remove(eventId)
+            return@withContext false
+        }
+
+        val acked = withTimeoutOrNull(ACK_TIMEOUT_MS) { ackDeferred.await() } == true
+        pendingAcks.remove(eventId)
+        acked
     }
 
     override fun cancelTransfer(messageId: String) {
@@ -349,6 +364,7 @@ class BluetoothRfcommTransport(
         receiverRegistered = true
     }
 
+    @Synchronized
     @SuppressLint("MissingPermission")
     override fun startListening() {
         val btAdapter = adapter
@@ -519,8 +535,13 @@ class BluetoothRfcommTransport(
             return
         }
 
+        if (_status.value.connectedPeer?.id == peerId && _status.value.state == PeerConnectionState.CONNECTED) {
+            return // Already connected to this exact peer
+        }
+        if (connectJob?.isActive == true && _status.value.state == PeerConnectionState.CONNECTING) {
+            return // Avoid duplicate concurrent connect attempts
+        }
         stopDiscovery()
-        connectJob?.cancel()
 
         val peerName = existingPeer?.name
             ?: runCatching { targetDevice.name }.getOrNull()?.takeIf { it.isNotBlank() }
@@ -677,13 +698,26 @@ class BluetoothRfcommTransport(
             JSON_TYPE_REACTION -> {
                 val messageId = json.optString("messageId").takeIf { it.isNotBlank() } ?: return
                 val emoji = json.optString("emoji")
+                val eventId = json.optString("eventId")
                 val reaction = TransportReaction(
                     messageId = messageId,
                     senderId = peer.id,
                     emoji = emoji,
-                    timestampMillis = json.optLong("ts", System.currentTimeMillis())
+                    timestampMillis = json.optLong("ts", System.currentTimeMillis()),
+                    eventId = eventId
                 )
-                incomingReactionHandler?.invoke(reaction)
+                val handler = incomingReactionHandler
+                val persistResult = if (handler != null) {
+                    runCatching { handler(reaction) }.getOrDefault(IncomingPersistResult.FAILED)
+                } else {
+                    IncomingPersistResult.FAILED
+                }
+                if (eventId.isNotBlank() &&
+                    (persistResult == IncomingPersistResult.PERSISTED ||
+                        persistResult == IncomingPersistResult.DUPLICATE_EXISTS)
+                ) {
+                    sendAck(eventId)
+                }
             }
 
             JSON_TYPE_AVATAR_META -> {

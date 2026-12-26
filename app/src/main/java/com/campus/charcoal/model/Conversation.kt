@@ -9,5 +9,6 @@ data class Conversation(
     val unreadCount: Int = 0,
     val isLastMessageFromMe: Boolean = false,
     val lastMessageStatus: MessageStatus = MessageStatus.SENT,
-    val isPinned: Boolean = false
+    val isPinned: Boolean = false,
+    val pinnedAtMillis: Long? = null
 )

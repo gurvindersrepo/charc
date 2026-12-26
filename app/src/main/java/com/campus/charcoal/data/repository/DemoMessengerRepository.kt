@@ -35,7 +35,12 @@ class DemoMessengerRepository : MessengerRepository {
 
     private val _conversations = MutableStateFlow(
         DemoDataProvider.initialConversations(initialMsgs)
-            .sortedWith(compareByDescending<Conversation> { it.isPinned }.thenByDescending { it.lastMessageTimestamp })
+            .map { if (it.isPinned) it.copy(pinnedAtMillis = it.lastMessageTimestamp) else it }
+            .sortedWith(
+                compareByDescending<Conversation> { it.isPinned }
+                    .thenByDescending { if (it.isPinned) (it.pinnedAtMillis ?: 0L) else 0L }
+                    .thenByDescending { it.lastMessageTimestamp }
+            )
     )
     override val conversations: StateFlow<List<Conversation>> = _conversations.asStateFlow()
 
@@ -90,6 +95,30 @@ class DemoMessengerRepository : MessengerRepository {
                         .thenByDescending { it.lastMessageTimestamp }
                 )
         }
+    }
+
+    override fun togglePinConversation(conversationId: String) {
+        val now = System.currentTimeMillis()
+        _conversations.update { list ->
+            list.map { conv ->
+                if (conv.id == conversationId) {
+                    val nextPinned = !conv.isPinned
+                    conv.copy(
+                        isPinned = nextPinned,
+                        pinnedAtMillis = if (nextPinned) now else null
+                    )
+                } else conv
+            }.sortedWith(
+                compareByDescending<Conversation> { it.isPinned }
+                    .thenByDescending { if (it.isPinned) (it.pinnedAtMillis ?: 0L) else 0L }
+                    .thenByDescending { it.lastMessageTimestamp }
+            )
+        }
+    }
+
+    override fun deleteConversation(conversationId: String) {
+        _conversations.update { list -> list.filterNot { it.id == conversationId } }
+        _messagesByConversation.update { map -> map - conversationId }
     }
 
     override fun markConversationRead(conversationId: String) {

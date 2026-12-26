@@ -22,22 +22,33 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
+import com.campus.charcoal.model.Conversation
 import com.campus.charcoal.model.UserProfile
 import com.campus.charcoal.ui.components.BrandMark
 import com.campus.charcoal.ui.components.ConnectionBadge
@@ -48,18 +59,23 @@ import com.campus.charcoal.ui.theme.CharcoalTheme
 import com.campus.charcoal.ui.theme.Spacing
 import com.campus.charcoal.ui.viewmodel.ConversationsUiState
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConversationsScreen(
     uiState: ConversationsUiState,
     userProfile: UserProfile,
     compactMode: Boolean,
     onConversationClick: (String) -> Unit,
+    onTogglePin: (String) -> Unit = {},
+    onDeleteConversation: (String) -> Unit = {},
     onSearchClick: () -> Unit,
     onNewConversationClick: () -> Unit,
     onProfileClick: () -> Unit,
     onSettingsClick: () -> Unit,
     onNetworkStatusClick: () -> Unit
 ) {
+    var selectedForMenu by remember { mutableStateOf<Conversation?>(null) }
+    var pendingDelete by remember { mutableStateOf<Conversation?>(null) }
     Scaffold(
         modifier = Modifier
             .fillMaxSize()
@@ -237,11 +253,119 @@ fun ConversationsScreen(
                             conversation = conversation,
                             compact = compactMode,
                             showDivider = index < uiState.conversations.lastIndex,
-                            onClick = { onConversationClick(conversation.id) }
+                            onClick = { onConversationClick(conversation.id) },
+                            onLongClick = { selectedForMenu = conversation }
                         )
                     }
                 }
             }
         }
+    }
+
+    val menuConv = selectedForMenu
+    if (menuConv != null) {
+        ModalBottomSheet(
+            onDismissRequest = { selectedForMenu = null },
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(bottom = 16.dp)
+            ) {
+                Text(
+                    text = menuConv.contact.displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier.padding(horizontal = Spacing.xxl, vertical = 10.dp)
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = CharcoalTheme.colors.divider)
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            onTogglePin(menuConv.id)
+                            selectedForMenu = null
+                        }
+                        .padding(horizontal = Spacing.xxl, vertical = 15.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PushPin,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(16.dp))
+                    Text(
+                        text = if (menuConv.isPinned) "Unpin chat" else "Pin chat",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            pendingDelete = menuConv
+                            selectedForMenu = null
+                        }
+                        .padding(horizontal = Spacing.xxl, vertical = 15.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(16.dp))
+                    Text(
+                        text = "Delete chat",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        }
+    }
+
+    val deleteConv = pendingDelete
+    if (deleteConv != null) {
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = {
+                Text(
+                    text = "Delete chat with ${deleteConv.contact.displayName}?",
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Text(
+                    text = "This removes the conversation, messages, reactions, and unreferenced local media from this phone only. The other person's copy is not deleted.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteConversation(deleteConv.id)
+                        pendingDelete = null
+                    }
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) {
+                    Text("Cancel", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        )
     }
 }

@@ -13,5 +13,6 @@ data class ReactionEntity(
     val senderId: String,
     val emoji: String,
     val timestampMillis: Long,
-    val isMine: Boolean
+    val isMine: Boolean,
+    val eventId: String = ""
 )

@@ -12,5 +12,6 @@ data class ConversationEntity(
     val unreadCount: Int,
     val isLastMessageFromMe: Boolean,
     val lastMessageStatus: String,
-    val isPinned: Boolean
+    val isPinned: Boolean,
+    val pinnedAtMillis: Long? = null
 )

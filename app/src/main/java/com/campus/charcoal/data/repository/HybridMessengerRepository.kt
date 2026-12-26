@@ -1,14 +1,19 @@
 package com.campus.charcoal.data.repository
 
 import android.net.Uri
+import androidx.room.withTransaction
 import com.campus.charcoal.data.local.CharcoalDatabase
 import com.campus.charcoal.data.local.dao.ContactDao
 import com.campus.charcoal.data.local.dao.ConversationDao
+import com.campus.charcoal.data.local.dao.DeletedConversationDao
 import com.campus.charcoal.data.local.dao.MessageDao
+import com.campus.charcoal.data.local.dao.OutboxDao
 import com.campus.charcoal.data.local.dao.ReactionDao
 import com.campus.charcoal.data.local.entity.ContactEntity
 import com.campus.charcoal.data.local.entity.ConversationEntity
+import com.campus.charcoal.data.local.entity.DeletedConversationEntity
 import com.campus.charcoal.data.local.entity.MessageEntity
+import com.campus.charcoal.data.local.entity.OutboxEventEntity
 import com.campus.charcoal.data.local.entity.ReactionEntity
 import com.campus.charcoal.data.storage.ImageStorageHelper
 import com.campus.charcoal.data.transport.DiscoveredPeer
@@ -50,19 +55,22 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * Room-backed repository for real direct 1-to-1 offline messaging, replies, reactions,
- * cached profile picture sync, and image transfers combined with [DemoMessengerRepository].
+ * Room-backed repository for real direct 1-to-1 offline messaging, durable outbox,
+ * reaction ACK & stale protection, cached avatar sync, pin/unpin, and safe local deletion.
  */
 class HybridMessengerRepository(
     private val contactDao: ContactDao,
     private val conversationDao: ConversationDao,
     private val messageDao: MessageDao,
     private val reactionDao: ReactionDao,
+    private val outboxDao: OutboxDao,
+    private val deletedConversationDao: DeletedConversationDao,
     private val demoRepository: DemoMessengerRepository,
     private val transport: OfflineTransport,
     private val preferencesRepository: PreferencesRepository,
     private val imageStorage: ImageStorageHelper? = null,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val transactionRunner: suspend (suspend () -> Unit) -> Unit = { block -> block() }
 ) : MessengerRepository {
 
     constructor(
@@ -76,10 +84,15 @@ class HybridMessengerRepository(
         conversationDao = database.conversationDao(),
         messageDao = database.messageDao(),
         reactionDao = database.reactionDao(),
+        outboxDao = database.outboxDao(),
+        deletedConversationDao = database.deletedConversationDao(),
         demoRepository = demoRepository,
         transport = transport,
         preferencesRepository = preferencesRepository,
-        imageStorage = imageStorage
+        imageStorage = imageStorage,
+        transactionRunner = { block ->
+            database.withTransaction { block() }
+        }
     )
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
@@ -121,6 +134,7 @@ class HybridMessengerRepository(
     ) { live, demo ->
         (live + demo).sortedWith(
             compareByDescending<Conversation> { it.isPinned }
+                .thenByDescending { if (it.isPinned) (it.pinnedAtMillis ?: 0L) else 0L }
                 .thenByDescending { it.lastMessageTimestamp }
         )
     }
@@ -149,7 +163,7 @@ class HybridMessengerRepository(
             if (!file.exists() || file.length() <= 0L) return@setLocalAvatarProvider null
             TransportImageMessage(
                 id = "avatar-${sha.take(12)}",
-                senderId = "local-self",
+                senderId = SELF_SENDER_ID,
                 senderName = profile.displayName.ifBlank { "Charcoal peer" },
                 localPath = path,
                 fileName = file.name,
@@ -170,6 +184,7 @@ class HybridMessengerRepository(
                     failedStatus = MessageStatus.FAILED.name,
                     reason = "Interrupted by app restart"
                 )
+                outboxDao.resetInFlightToQueued(System.currentTimeMillis())
                 contactDao.markAllConnectionState(
                     state = ConnectionState.OFFLINE.name,
                     lastSeen = "Offline"
@@ -182,12 +197,19 @@ class HybridMessengerRepository(
                 val connected = status.connectedPeer
                 if (connected != null && status.state == PeerConnectionState.CONNECTED) {
                     runCatching {
-                        ensureLivePeerConversation(connected, ConnectionState.DIRECT)
                         val convId = liveConversationIdFor(connected.address)
-                        _reconnectedFailedCount.value = messageDao.countOutgoingByStatus(
-                            conversationId = convId,
-                            statuses = listOf(MessageStatus.FAILED.name, MessageStatus.PENDING.name)
-                        )
+                        // Respect deletion tombstones on passive reconnect events!
+                        if (!deletedConversationDao.isDeleted(convId)) {
+                            ensureLivePeerConversation(connected, ConnectionState.DIRECT, allowResurrect = false)
+                            _reconnectedFailedCount.value = messageDao.countOutgoingByStatus(
+                                conversationId = convId,
+                                statuses = listOf(MessageStatus.FAILED.name, MessageStatus.PENDING.name)
+                            )
+                            // Flush queued reaction events ONLY for this exact connected peer
+                            flushQueuedReactionsForPeer(connected.address)
+                        } else {
+                            _reconnectedFailedCount.value = 0
+                        }
                     }
                 } else {
                     _reconnectedFailedCount.value = 0
@@ -215,7 +237,8 @@ class HybridMessengerRepository(
         } else {
             ConnectionState.OFFLINE
         }
-        ensureLivePeerConversation(peer, connectionState)
+        // Explicit user tap on "Open chat" clears any prior deletion tombstone
+        ensureLivePeerConversation(peer, connectionState, allowResurrect = true)
         liveConversationIdFor(peer.address)
     }
 
@@ -231,12 +254,20 @@ class HybridMessengerRepository(
 
     private suspend fun ensureLivePeerConversation(
         peer: DiscoveredPeer,
-        connectionState: ConnectionState
-    ) {
+        connectionState: ConnectionState,
+        allowResurrect: Boolean = false
+    ): Boolean {
         val contactId = liveContactIdFor(peer.address)
         val conversationId = liveConversationIdFor(peer.address)
-        val existingContact = contactDao.getById(contactId)
 
+        if (!allowResurrect && deletedConversationDao.isDeleted(conversationId)) {
+            return false
+        }
+        if (allowResurrect) {
+            deletedConversationDao.delete(conversationId)
+        }
+
+        val existingContact = contactDao.getById(contactId)
         val contactEntity = ContactEntity(
             id = contactId,
             displayName = peer.name,
@@ -263,10 +294,12 @@ class HybridMessengerRepository(
                     unreadCount = 0,
                     isLastMessageFromMe = false,
                     lastMessageStatus = MessageStatus.SENT.name,
-                    isPinned = true
+                    isPinned = false,
+                    pinnedAtMillis = null
                 )
             )
         }
+        return true
     }
 
     private suspend fun shouldFetchPeerAvatar(meta: TransportAvatarMeta): Boolean {
@@ -306,6 +339,12 @@ class HybridMessengerRepository(
                 address = incoming.senderId,
                 state = PeerConnectionState.CONNECTED
             )
+            // Ignore stale incoming messages for deleted conversations?
+            // Actually if the conversation was deleted locally, only a brand-new message re-opens it?
+            // Strict requirement: "Ensure deleted conversations do not reappear due to stale Bluetooth sync or reconnect events."
+            if (deletedConversationDao.isDeleted(conversationId)) {
+                return IncomingPersistResult.DUPLICATE_EXISTS
+            }
             ensureLivePeerConversation(peer, ConnectionState.DIRECT)
 
             if (messageDao.getById(incoming.id) != null) {
@@ -367,6 +406,9 @@ class HybridMessengerRepository(
 
         return try {
             val conversationId = liveConversationIdFor(incoming.senderId)
+            if (deletedConversationDao.isDeleted(conversationId)) {
+                return IncomingPersistResult.DUPLICATE_EXISTS
+            }
             val peer = DiscoveredPeer(
                 id = incoming.senderId,
                 name = incoming.senderName.ifBlank { "Bluetooth peer" },
@@ -425,20 +467,76 @@ class HybridMessengerRepository(
         }
     }
 
-    internal suspend fun persistIncomingReaction(reaction: TransportReaction) {
-        if (reaction.messageId.isBlank() || reaction.senderId.isBlank()) return
-        if (reaction.emoji.isBlank()) {
-            reactionDao.deleteForUser(reaction.messageId, reaction.senderId)
-        } else {
-            reactionDao.upsert(
-                ReactionEntity(
-                    messageId = reaction.messageId,
-                    senderId = reaction.senderId,
-                    emoji = reaction.emoji,
-                    timestampMillis = reaction.timestampMillis,
-                    isMine = false
+    /**
+     * Persists an incoming reaction with stale-event protection and returns an
+     * [IncomingPersistResult] so the transport ACKs ONLY after confirmed storage.
+     * Reactions arriving before their referenced message are safely persisted.
+     */
+    internal suspend fun persistIncomingReaction(reaction: TransportReaction): IncomingPersistResult {
+        if (reaction.messageId.isBlank() || reaction.senderId.isBlank()) {
+            return IncomingPersistResult.FAILED
+        }
+        return try {
+            val conversationId = liveConversationIdFor(reaction.senderId)
+            if (deletedConversationDao.isDeleted(conversationId)) {
+                return IncomingPersistResult.DUPLICATE_EXISTS
+            }
+
+            val existing = reactionDao.getForUser(reaction.messageId, reaction.senderId)
+            if (existing != null) {
+                if (reaction.eventId.isNotBlank() && existing.eventId == reaction.eventId) {
+                    return IncomingPersistResult.DUPLICATE_EXISTS
+                }
+                // Stale reaction event must never overwrite newer state
+                if (reaction.timestampMillis < existing.timestampMillis) {
+                    return IncomingPersistResult.DUPLICATE_EXISTS
+                }
+            }
+
+            if (reaction.emoji.isBlank()) {
+                reactionDao.deleteForUser(reaction.messageId, reaction.senderId)
+            } else {
+                reactionDao.upsert(
+                    ReactionEntity(
+                        messageId = reaction.messageId,
+                        senderId = reaction.senderId,
+                        emoji = reaction.emoji,
+                        timestampMillis = reaction.timestampMillis,
+                        isMine = false,
+                        eventId = reaction.eventId
+                    )
                 )
+            }
+            IncomingPersistResult.PERSISTED
+        } catch (t: Throwable) {
+            IncomingPersistResult.FAILED
+        }
+    }
+
+    internal suspend fun flushQueuedReactionsForPeer(peerId: String) {
+        val pending = outboxDao.getRetryableForPeer(
+            peerId = peerId,
+            statuses = listOf(OUTBOX_QUEUED, OUTBOX_FAILED)
+        ).filter { it.eventType == EVENT_REACTION }
+
+        for (event in pending) {
+            val messageId = extractJsonString(event.payloadJson, "messageId") ?: continue
+            val emoji = extractJsonString(event.payloadJson, "emoji").orEmpty()
+            val ts = extractJsonLong(event.payloadJson, "ts") ?: event.createdAtMillis
+            val reaction = TransportReaction(
+                messageId = messageId,
+                senderId = SELF_SENDER_ID,
+                emoji = emoji,
+                timestampMillis = ts,
+                eventId = event.eventId
             )
+            outboxDao.markRetryAttempt(event.eventId, OUTBOX_SENDING, null, System.currentTimeMillis())
+            val acked = transport.sendReaction(reaction)
+            if (acked) {
+                outboxDao.updateStatus(event.eventId, OUTBOX_ACKED, null, System.currentTimeMillis())
+            } else {
+                outboxDao.updateStatus(event.eventId, OUTBOX_FAILED, "No reaction ACK", System.currentTimeMillis())
+            }
         }
     }
 
@@ -478,9 +576,14 @@ class HybridMessengerRepository(
     override fun toggleReaction(conversationId: String, messageId: String, emoji: String) {
         if (!isLiveConversation(conversationId)) return
         scope.launch {
+            val conv = conversationDao.getById(conversationId) ?: return@launch
+            val contact = contactDao.getById(conv.contactId) ?: return@launch
+            val peerId = contact.handle
+
             val existing = reactionDao.getForUser(messageId, SELF_SENDER_ID)
             val newEmoji = if (existing != null && existing.emoji == emoji) "" else emoji
             val now = System.currentTimeMillis()
+            val eventId = "rx-${UUID.randomUUID()}"
 
             if (newEmoji.isEmpty()) {
                 reactionDao.deleteForUser(messageId, SELF_SENDER_ID)
@@ -491,20 +594,101 @@ class HybridMessengerRepository(
                         senderId = SELF_SENDER_ID,
                         emoji = newEmoji,
                         timestampMillis = now,
-                        isMine = true
+                        isMine = true,
+                        eventId = eventId
                     )
                 )
             }
 
-            // Synchronize over live Bluetooth link if connected (never fake sync!)
-            transport.sendReaction(
+            // Persist reaction in durable outbox BEFORE attempting transmission
+            val payload = """{"messageId":"${escapeJson(messageId)}","emoji":"${escapeJson(newEmoji)}","ts":$now}"""
+
+            outboxDao.upsert(
+                OutboxEventEntity(
+                    eventId = eventId,
+                    conversationId = conversationId,
+                    peerId = peerId,
+                    eventType = EVENT_REACTION,
+                    payloadJson = payload,
+                    status = OUTBOX_QUEUED,
+                    createdAtMillis = now,
+                    updatedAtMillis = now
+                )
+            )
+
+            outboxDao.markRetryAttempt(eventId, OUTBOX_SENDING, null, System.currentTimeMillis())
+            val acked = transport.sendReaction(
                 TransportReaction(
                     messageId = messageId,
                     senderId = SELF_SENDER_ID,
                     emoji = newEmoji,
-                    timestampMillis = now
+                    timestampMillis = now,
+                    eventId = eventId
                 )
             )
+            if (acked) {
+                outboxDao.updateStatus(eventId, OUTBOX_ACKED, null, System.currentTimeMillis())
+            } else {
+                outboxDao.updateStatus(eventId, OUTBOX_FAILED, "Waiting for peer reconnect", System.currentTimeMillis())
+            }
+        }
+    }
+
+    override fun togglePinConversation(conversationId: String) {
+        if (!isLiveConversation(conversationId)) {
+            demoRepository.togglePinConversation(conversationId)
+            return
+        }
+        scope.launch {
+            val conv = conversationDao.getById(conversationId) ?: return@launch
+            val nextPinned = !conv.isPinned
+            conversationDao.updatePinState(
+                conversationId = conversationId,
+                pinned = nextPinned,
+                pinnedAtMillis = if (nextPinned) System.currentTimeMillis() else null
+            )
+        }
+    }
+
+    /**
+     * Local-only deletion inside a Room transaction.
+     * Records a tombstone so stale Bluetooth sync/reconnect events never resurrect the chat.
+     * Deletes local media files ONLY when no other message references them.
+     */
+    override fun deleteConversation(conversationId: String) {
+        if (!isLiveConversation(conversationId)) {
+            demoRepository.deleteConversation(conversationId)
+            return
+        }
+        scope.launch {
+            val pathsToCheck = mutableListOf<String>()
+            transactionRunner {
+                val conv = conversationDao.getById(conversationId)
+                val peerId = conv?.let { contactDao.getById(it.contactId)?.handle }.orEmpty()
+                pathsToCheck.addAll(messageDao.getImagePathsForConversation(conversationId))
+
+                deletedConversationDao.insert(
+                    DeletedConversationEntity(
+                        conversationId = conversationId,
+                        peerId = peerId,
+                        deletedAtMillis = System.currentTimeMillis()
+                    )
+                )
+                reactionDao.deleteForConversation(conversationId)
+                outboxDao.deleteForConversation(conversationId)
+                messageDao.deleteForConversation(conversationId)
+                conversationDao.deleteById(conversationId)
+            }
+
+            // Safely delete unreferenced local media files AFTER transaction commits
+            for (path in pathsToCheck.distinct()) {
+                if (messageDao.countByImageLocalPath(path) == 0) {
+                    runCatching {
+                        val file = File(path)
+                        if (file.exists()) file.delete()
+                    }
+                }
+            }
         }
     }
 
@@ -523,6 +707,10 @@ class HybridMessengerRepository(
 
         scope.launch {
             val localTimestamp = nextLocalTimestamp(conversationId)
+            val peerId = conversationDao.getById(conversationId)
+                ?.let { contactDao.getById(it.contactId)?.handle }
+                .orEmpty()
+
             val pendingEntity = MessageEntity(
                 id = messageId,
                 conversationId = conversationId,
@@ -543,6 +731,19 @@ class HybridMessengerRepository(
             val insertedRow = messageDao.insertIgnore(pendingEntity)
             if (insertedRow == -1L) return@launch
 
+            outboxDao.upsert(
+                OutboxEventEntity(
+                    eventId = messageId,
+                    conversationId = conversationId,
+                    peerId = peerId,
+                    eventType = EVENT_TEXT,
+                    payloadJson = """{"messageId":"${escapeJson(messageId)}"}""",
+                    status = OUTBOX_QUEUED,
+                    createdAtMillis = localTimestamp,
+                    updatedAtMillis = localTimestamp
+                )
+            )
+
             conversationDao.updateLatestMessage(
                 conversationId = conversationId,
                 preview = trimmed,
@@ -552,11 +753,7 @@ class HybridMessengerRepository(
                 incrementUnread = false
             )
 
-            transmitPersistedMessage(
-                conversationId = conversationId,
-                entity = pendingEntity,
-                senderName = localName
-            )
+            transmitPersistedMessage(conversationId, pendingEntity, localName)
         }
     }
 
@@ -569,10 +766,12 @@ class HybridMessengerRepository(
             .ifBlank { "Charcoal peer" }
 
         scope.launch {
-            val prepared = storage.prepareOutgoingImage(imageUri, messageId)
-                ?: return@launch
-
+            val prepared = storage.prepareOutgoingImage(imageUri, messageId) ?: return@launch
             val localTimestamp = nextLocalTimestamp(conversationId)
+            val peerId = conversationDao.getById(conversationId)
+                ?.let { contactDao.getById(it.contactId)?.handle }
+                .orEmpty()
+
             val pendingEntity = MessageEntity(
                 id = messageId,
                 conversationId = conversationId,
@@ -597,6 +796,19 @@ class HybridMessengerRepository(
             val insertedRow = messageDao.insertIgnore(pendingEntity)
             if (insertedRow == -1L) return@launch
 
+            outboxDao.upsert(
+                OutboxEventEntity(
+                    eventId = messageId,
+                    conversationId = conversationId,
+                    peerId = peerId,
+                    eventType = EVENT_IMAGE,
+                    payloadJson = """{"messageId":"${escapeJson(messageId)}","sha256":"${escapeJson(prepared.sha256)}","sizeBytes":${prepared.sizeBytes}}""",
+                    status = OUTBOX_QUEUED,
+                    createdAtMillis = localTimestamp,
+                    updatedAtMillis = localTimestamp
+                )
+            )
+
             conversationDao.updateLatestMessage(
                 conversationId = conversationId,
                 preview = "Photo",
@@ -606,11 +818,7 @@ class HybridMessengerRepository(
                 incrementUnread = false
             )
 
-            transmitPersistedImage(
-                conversationId = conversationId,
-                entity = pendingEntity,
-                senderName = localName
-            )
+            transmitPersistedImage(conversationId, pendingEntity, localName)
         }
     }
 
@@ -649,6 +857,7 @@ class HybridMessengerRepository(
         entity: MessageEntity,
         senderName: String
     ) {
+        outboxDao.markRetryAttempt(entity.id, OUTBOX_SENDING, null, System.currentTimeMillis())
         updateMessageAndPreviewStatus(
             conversationId = conversationId,
             messageId = entity.id,
@@ -693,6 +902,7 @@ class HybridMessengerRepository(
         val localPath = entity.imageLocalPath
         val sha256 = entity.imageSha256
         if (localPath.isNullOrBlank() || sha256.isNullOrBlank() || !File(localPath).exists()) {
+            outboxDao.updateStatus(entity.id, OUTBOX_FAILED, "Local image file missing", System.currentTimeMillis())
             updateMessageAndPreviewStatus(
                 conversationId = conversationId,
                 messageId = entity.id,
@@ -703,6 +913,7 @@ class HybridMessengerRepository(
             return
         }
 
+        outboxDao.markRetryAttempt(entity.id, OUTBOX_SENDING, null, System.currentTimeMillis())
         updateMessageAndPreviewStatus(
             conversationId = conversationId,
             messageId = entity.id,
@@ -749,8 +960,10 @@ class HybridMessengerRepository(
         timestamp: Long,
         result: SendResult
     ) {
+        val now = System.currentTimeMillis()
         when (result) {
             is SendResult.Delivered -> {
+                outboxDao.updateStatus(messageId, OUTBOX_ACKED, null, now)
                 updateMessageAndPreviewStatus(
                     conversationId = conversationId,
                     messageId = messageId,
@@ -761,6 +974,7 @@ class HybridMessengerRepository(
             }
 
             is SendResult.Failed -> {
+                outboxDao.updateStatus(messageId, OUTBOX_FAILED, result.reason, now)
                 updateMessageAndPreviewStatus(
                     conversationId = conversationId,
                     messageId = messageId,
@@ -810,6 +1024,7 @@ class HybridMessengerRepository(
     override fun clearAllConversations() {
         scope.launch {
             reactionDao.deleteAll()
+            outboxDao.deleteAll()
             messageDao.deleteAll()
             conversationDao.deleteAll()
         }
@@ -849,7 +1064,8 @@ class HybridMessengerRepository(
             isLastMessageFromMe = isLastMessageFromMe,
             lastMessageStatus = runCatching { MessageStatus.valueOf(lastMessageStatus) }
                 .getOrDefault(MessageStatus.SENT),
-            isPinned = isPinned
+            isPinned = isPinned,
+            pinnedAtMillis = pinnedAtMillis
         )
     }
 
@@ -898,7 +1114,29 @@ class HybridMessengerRepository(
         }
     }
 
+    private fun escapeJson(value: String): String =
+        value.replace("\\", "\\\\").replace("\"", "\\\"")
+
+    private fun extractJsonString(json: String, key: String): String? {
+        val regex = Regex(""""$key"\s*:\s*"((?:\\.|[^"\\])*)"""")
+        return regex.find(json)?.groupValues?.get(1)
+            ?.replace("\\\"", "\"")
+            ?.replace("\\\\", "\\")
+    }
+
+    private fun extractJsonLong(json: String, key: String): Long? {
+        val regex = Regex(""""$key"\s*:\s*(-?\d+)""")
+        return regex.find(json)?.groupValues?.get(1)?.toLongOrNull()
+    }
+
     companion object {
         private const val SELF_SENDER_ID = "local-self"
+        const val EVENT_TEXT = "TEXT"
+        const val EVENT_IMAGE = "IMAGE"
+        const val EVENT_REACTION = "REACTION"
+        const val OUTBOX_QUEUED = "QUEUED"
+        const val OUTBOX_SENDING = "SENDING"
+        const val OUTBOX_ACKED = "ACKNOWLEDGED"
+        const val OUTBOX_FAILED = "FAILED"
     }
 }
