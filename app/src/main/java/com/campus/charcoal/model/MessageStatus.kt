@@ -1,9 +1,10 @@
 package com.campus.charcoal.model
 
 enum class MessageStatus {
-    SENDING,   // Pending locally (not yet acknowledged by peer)
-    SENT,      // Acknowledged by peer (sent to peer)
-    DELIVERED, // Legacy demo state for sample conversations
-    READ,      // Legacy demo state for sample conversations
-    FAILED     // Delivery failed (disconnected, timeout, or write error)
+    PENDING,   // Saved locally in Room before transmission begins
+    SENDING,   // Currently transmitting over local Bluetooth socket
+    SENT,      // Local socket write succeeded; waiting for receiver ACK
+    DELIVERED, // Receiver explicitly acknowledged receipt via ACK packet
+    READ,      // Legacy sample conversation state
+    FAILED     // Write error, disconnected, timeout, or interrupted by restart
 }

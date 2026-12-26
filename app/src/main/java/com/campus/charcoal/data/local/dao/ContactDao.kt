@@ -16,5 +16,11 @@ interface ContactDao {
     suspend fun getById(id: String): ContactEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(contact: ContactEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(contacts: List<ContactEntity>)
+
+    @Query("UPDATE contacts SET connectionState = :state, lastSeenLabel = :lastSeen, hopCount = 0")
+    suspend fun markAllConnectionState(state: String, lastSeen: String)
 }

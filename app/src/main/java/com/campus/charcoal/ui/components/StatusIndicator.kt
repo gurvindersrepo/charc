@@ -86,6 +86,7 @@ fun MessageStatusIcon(
     size: Dp = 14.dp
 ) {
     val icon = when (status) {
+        MessageStatus.PENDING -> Icons.Rounded.Schedule
         MessageStatus.SENDING -> Icons.Rounded.Schedule
         MessageStatus.SENT -> Icons.Rounded.Done
         MessageStatus.DELIVERED -> Icons.Rounded.DoneAll
@@ -97,14 +98,16 @@ fun MessageStatusIcon(
         MessageStatus.DELIVERED -> MaterialTheme.colorScheme.onSurfaceVariant
         MessageStatus.SENT -> CharcoalTheme.colors.textMuted
         MessageStatus.SENDING -> CharcoalTheme.colors.textMuted
+        MessageStatus.PENDING -> CharcoalTheme.colors.textMuted
         MessageStatus.FAILED -> MaterialTheme.colorScheme.error
     }
     val description = when (status) {
-        MessageStatus.SENDING -> "Pending"
-        MessageStatus.SENT -> "Sent to peer"
+        MessageStatus.PENDING -> "Pending"
+        MessageStatus.SENDING -> "Sending"
+        MessageStatus.SENT -> "Sent"
         MessageStatus.DELIVERED -> "Delivered"
         MessageStatus.READ -> "Read"
-        MessageStatus.FAILED -> "Delivery failed"
+        MessageStatus.FAILED -> "Failed"
     }
     Icon(
         imageVector = icon,

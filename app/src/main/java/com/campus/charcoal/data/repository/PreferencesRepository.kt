@@ -1,5 +1,7 @@
 package com.campus.charcoal.data.repository
 
+import android.content.Context
+import android.content.SharedPreferences
 import com.campus.charcoal.model.AppSettings
 import com.campus.charcoal.model.UserProfile
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -7,25 +9,87 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
-class PreferencesRepository {
-    private val _hasCompletedOnboarding = MutableStateFlow(false)
+class PreferencesRepository(context: Context? = null) {
+
+    private val prefs: SharedPreferences? = context?.applicationContext
+        ?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val _hasCompletedOnboarding = MutableStateFlow(
+        prefs?.getBoolean(KEY_ONBOARDING_DONE, false) ?: false
+    )
     val hasCompletedOnboarding: StateFlow<Boolean> = _hasCompletedOnboarding.asStateFlow()
 
-    private val _userProfile = MutableStateFlow(UserProfile())
+    private val _userProfile = MutableStateFlow(loadProfile())
     val userProfile: StateFlow<UserProfile> = _userProfile.asStateFlow()
 
-    private val _settings = MutableStateFlow(AppSettings())
+    private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
     fun completeOnboarding() {
         _hasCompletedOnboarding.value = true
+        prefs?.edit()?.putBoolean(KEY_ONBOARDING_DONE, true)?.apply()
     }
 
     fun updateProfile(profile: UserProfile) {
         _userProfile.value = profile
+        prefs?.edit()
+            ?.putString(KEY_DISPLAY_NAME, profile.displayName)
+            ?.putString(KEY_HANDLE, profile.handle)
+            ?.putString(KEY_DEPARTMENT, profile.department)
+            ?.putString(KEY_STATUS_NOTE, profile.statusNote)
+            ?.putInt(KEY_AVATAR_COLOR, profile.avatarColorIndex)
+            ?.apply()
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        _settings.update(transform)
+        _settings.update { current ->
+            val next = transform(current)
+            prefs?.edit()
+                ?.putBoolean(KEY_DARK_THEME, next.darkTheme)
+                ?.putBoolean(KEY_COMPACT_LIST, next.compactConversations)
+                ?.putBoolean(KEY_READ_RECEIPTS, next.readReceiptsEnabled)
+                ?.putBoolean(KEY_RELAY_ENABLED, next.relayMessagesEnabled)
+                ?.putBoolean(KEY_DISCOVERY_ENABLED, next.discoveryEnabled)
+                ?.apply()
+            next
+        }
+    }
+
+    private fun loadProfile(): UserProfile {
+        val p = prefs ?: return UserProfile()
+        return UserProfile(
+            displayName = p.getString(KEY_DISPLAY_NAME, "").orEmpty(),
+            handle = p.getString(KEY_HANDLE, "").orEmpty(),
+            department = p.getString(KEY_DEPARTMENT, "").orEmpty(),
+            statusNote = p.getString(KEY_STATUS_NOTE, "On campus · offline mesh ready")
+                ?: "On campus · offline mesh ready",
+            avatarColorIndex = p.getInt(KEY_AVATAR_COLOR, 0)
+        )
+    }
+
+    private fun loadSettings(): AppSettings {
+        val p = prefs ?: return AppSettings()
+        return AppSettings(
+            darkTheme = p.getBoolean(KEY_DARK_THEME, true),
+            compactConversations = p.getBoolean(KEY_COMPACT_LIST, false),
+            readReceiptsEnabled = p.getBoolean(KEY_READ_RECEIPTS, true),
+            relayMessagesEnabled = p.getBoolean(KEY_RELAY_ENABLED, true),
+            discoveryEnabled = p.getBoolean(KEY_DISCOVERY_ENABLED, true)
+        )
+    }
+
+    companion object {
+        private const val PREFS_NAME = "charcoal_prefs"
+        private const val KEY_ONBOARDING_DONE = "onboarding_done"
+        private const val KEY_DISPLAY_NAME = "profile_display_name"
+        private const val KEY_HANDLE = "profile_handle"
+        private const val KEY_DEPARTMENT = "profile_department"
+        private const val KEY_STATUS_NOTE = "profile_status_note"
+        private const val KEY_AVATAR_COLOR = "profile_avatar_color"
+        private const val KEY_DARK_THEME = "settings_dark_theme"
+        private const val KEY_COMPACT_LIST = "settings_compact_list"
+        private const val KEY_READ_RECEIPTS = "settings_read_receipts"
+        private const val KEY_RELAY_ENABLED = "settings_relay_enabled"
+        private const val KEY_DISCOVERY_ENABLED = "settings_discovery_enabled"
     }
 }

@@ -15,7 +15,10 @@ interface OfflineTransport {
     fun startDiscovery()
     fun stopDiscovery()
     fun connect(peerId: String)
-    suspend fun sendMessage(message: TransportMessage): SendResult
+    suspend fun sendMessage(
+        message: TransportMessage,
+        onLocalSent: (String) -> Unit = {}
+    ): SendResult
     fun disconnect()
     fun observeConnectionState(): Flow<TransportStatus>
     fun observeIncomingMessages(): Flow<TransportMessage>

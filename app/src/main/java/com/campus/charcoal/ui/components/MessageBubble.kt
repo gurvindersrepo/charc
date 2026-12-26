@@ -82,6 +82,7 @@ fun MessageBubble(
                 ) {
                     Text(
                         text = when (message.status) {
+                            com.campus.charcoal.model.MessageStatus.PENDING -> "${message.timeLabel} · Pending"
                             com.campus.charcoal.model.MessageStatus.FAILED -> "${message.timeLabel} · Failed"
                             else -> message.timeLabel
                         },

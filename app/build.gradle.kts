@@ -1,6 +1,8 @@
 plugins {
     alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.ksp)
 }
 
 android {
@@ -35,6 +37,12 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    kotlin {
+        compilerOptions {
+            jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+        }
+    }
+
     buildFeatures {
         compose = true
         buildConfig = true
@@ -64,10 +72,10 @@ dependencies {
 
     implementation(libs.androidx.navigation.compose)
 
-    // Room persistence layer prepared for upcoming local database & peer sync engine.
-    // Enable KSP/room-compiler when activating real on-device database persistence.
+    // Room local SQLite persistence for live offline conversations and messages
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
+    ksp(libs.androidx.room.compiler)
 
     implementation(libs.kotlinx.coroutines.android)
 

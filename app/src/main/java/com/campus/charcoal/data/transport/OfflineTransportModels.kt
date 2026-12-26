@@ -38,6 +38,6 @@ data class TransportStatus(
 )
 
 sealed interface SendResult {
-    data class SentToPeer(val messageId: String) : SendResult
+    data class Delivered(val messageId: String) : SendResult
     data class Failed(val messageId: String, val reason: String) : SendResult
 }

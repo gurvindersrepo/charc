@@ -524,7 +524,10 @@ class BluetoothRfcommTransport(
         }
     }
 
-    override suspend fun sendMessage(message: TransportMessage): SendResult = withContext(Dispatchers.IO) {
+    override suspend fun sendMessage(
+        message: TransportMessage,
+        onLocalSent: (String) -> Unit
+    ): SendResult = withContext(Dispatchers.IO) {
         val currentSocket = activeSocket
         if (currentSocket == null || !currentSocket.isConnected || writer == null) {
             return@withContext SendResult.Failed(message.id, "No peer connected")
@@ -551,13 +554,16 @@ class BluetoothRfcommTransport(
             return@withContext SendResult.Failed(message.id, "Write failed (disconnected)")
         }
 
+        // Local socket transmission succeeded; receiver has NOT acknowledged yet.
+        onLocalSent(message.id)
+
         val ackReceived = withTimeoutOrNull(ACK_TIMEOUT_MS) {
             ackDeferred.await()
         } == true
 
         pendingAcks.remove(message.id)
         if (ackReceived) {
-            SendResult.SentToPeer(message.id)
+            SendResult.Delivered(message.id)
         } else {
             SendResult.Failed(message.id, "No acknowledgement from peer")
         }
