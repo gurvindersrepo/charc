@@ -11,6 +11,7 @@ object Routes {
     const val NEW_CONVERSATION = "new_conversation"
     const val SEARCH = "search"
     const val SETTINGS = "settings"
+    const val NEARBY = "nearby"
     const val CONNECTION_STATUS = "connection_status"
 
     fun chat(conversationId: String): String = "chat/$conversationId"

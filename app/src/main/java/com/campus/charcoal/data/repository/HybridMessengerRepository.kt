@@ -155,6 +155,9 @@ class HybridMessengerRepository(
         transport.setIncomingAvatarReceivedHandler { received ->
             savePeerAvatar(received)
         }
+        transport.setLocalDisplayNameProvider {
+            preferencesRepository.userProfile.value.displayName.ifBlank { "Charcoal peer" }
+        }
         transport.setLocalAvatarProvider {
             val profile = preferencesRepository.userProfile.value
             val path = profile.avatarLocalPath ?: return@setLocalAvatarProvider null
@@ -205,8 +208,8 @@ class HybridMessengerRepository(
                                 conversationId = convId,
                                 statuses = listOf(MessageStatus.FAILED.name, MessageStatus.PENDING.name)
                             )
-                            // Flush queued reaction events ONLY for this exact connected peer
-                            flushQueuedReactionsForPeer(connected.address)
+                            // Safely retry queued TEXT, IMAGE, and REACTION events for this exact peer
+                            flushPendingOutboxForPeer(connected.address)
                         } else {
                             _reconnectedFailedCount.value = 0
                         }
@@ -513,31 +516,59 @@ class HybridMessengerRepository(
         }
     }
 
-    internal suspend fun flushQueuedReactionsForPeer(peerId: String) {
+    internal suspend fun flushPendingOutboxForPeer(peerId: String) {
         val pending = outboxDao.getRetryableForPeer(
             peerId = peerId,
             statuses = listOf(OUTBOX_QUEUED, OUTBOX_FAILED)
-        ).filter { it.eventType == EVENT_REACTION }
+        )
+        val localName = preferencesRepository.userProfile.value.displayName
+            .ifBlank { "Charcoal peer" }
 
         for (event in pending) {
-            val messageId = extractJsonString(event.payloadJson, "messageId") ?: continue
-            val emoji = extractJsonString(event.payloadJson, "emoji").orEmpty()
-            val ts = extractJsonLong(event.payloadJson, "ts") ?: event.createdAtMillis
-            val reaction = TransportReaction(
-                messageId = messageId,
-                senderId = SELF_SENDER_ID,
-                emoji = emoji,
-                timestampMillis = ts,
-                eventId = event.eventId
-            )
-            outboxDao.markRetryAttempt(event.eventId, OUTBOX_SENDING, null, System.currentTimeMillis())
-            val acked = transport.sendReaction(reaction)
-            if (acked) {
-                outboxDao.updateStatus(event.eventId, OUTBOX_ACKED, null, System.currentTimeMillis())
-            } else {
-                outboxDao.updateStatus(event.eventId, OUTBOX_FAILED, "No reaction ACK", System.currentTimeMillis())
+            when (event.eventType) {
+                EVENT_REACTION -> {
+                    val messageId = extractJsonString(event.payloadJson, "messageId") ?: continue
+                    val emoji = extractJsonString(event.payloadJson, "emoji").orEmpty()
+                    val ts = extractJsonLong(event.payloadJson, "ts") ?: event.createdAtMillis
+                    val reaction = TransportReaction(
+                        messageId = messageId,
+                        senderId = SELF_SENDER_ID,
+                        emoji = emoji,
+                        timestampMillis = ts,
+                        eventId = event.eventId
+                    )
+                    outboxDao.markRetryAttempt(event.eventId, OUTBOX_SENDING, null, System.currentTimeMillis())
+                    val acked = transport.sendReaction(reaction)
+                    if (acked) {
+                        outboxDao.updateStatus(event.eventId, OUTBOX_ACKED, null, System.currentTimeMillis())
+                    } else {
+                        outboxDao.updateStatus(event.eventId, OUTBOX_FAILED, "No reaction ACK", System.currentTimeMillis())
+                    }
+                }
+
+                EVENT_TEXT -> {
+                    val entity = messageDao.getById(event.eventId) ?: continue
+                    if (entity.status == MessageStatus.DELIVERED.name) {
+                        outboxDao.updateStatus(event.eventId, OUTBOX_ACKED, null, System.currentTimeMillis())
+                        continue
+                    }
+                    transmitPersistedMessage(event.conversationId, entity, localName)
+                }
+
+                EVENT_IMAGE -> {
+                    val entity = messageDao.getById(event.eventId) ?: continue
+                    if (entity.status == MessageStatus.DELIVERED.name) {
+                        outboxDao.updateStatus(event.eventId, OUTBOX_ACKED, null, System.currentTimeMillis())
+                        continue
+                    }
+                    transmitPersistedImage(event.conversationId, entity, localName)
+                }
             }
         }
+    }
+
+    internal suspend fun flushQueuedReactionsForPeer(peerId: String) {
+        flushPendingOutboxForPeer(peerId)
     }
 
     override fun observeMessages(conversationId: String): Flow<List<Message>> {

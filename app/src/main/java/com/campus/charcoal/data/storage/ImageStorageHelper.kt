@@ -210,10 +210,17 @@ class ImageStorageHelper(context: Context) {
         }
     }
 
-    fun cleanupStaleTempFiles() {
+    /**
+     * Deletes only abandoned temporary partial files older than [maxAgeMillis]
+     * so potentially recoverable recent transfers are never wiped on restart.
+     */
+    fun cleanupStaleTempFiles(maxAgeMillis: Long = ABANDONED_TEMP_MAX_AGE_MS) {
+        val cutoff = System.currentTimeMillis() - maxAgeMillis
         runCatching {
             tempDir.listFiles()?.forEach { file ->
-                if (file.isFile) file.delete()
+                if (file.isFile && file.lastModified() < cutoff) {
+                    file.delete()
+                }
             }
         }
     }
@@ -244,6 +251,7 @@ class ImageStorageHelper(context: Context) {
         private const val JPEG_QUALITY = 80
         private const val AVATAR_DIMENSION_PX = 320
         private const val AVATAR_JPEG_QUALITY = 78
+        private const val ABANDONED_TEMP_MAX_AGE_MS = 24L * 60L * 60L * 1000L
 
         fun computeSha256(file: File): String {
             val digest = MessageDigest.getInstance("SHA-256")

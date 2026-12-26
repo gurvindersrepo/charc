@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
@@ -71,6 +72,7 @@ fun ConversationsScreen(
     onSearchClick: () -> Unit,
     onNewConversationClick: () -> Unit,
     onProfileClick: () -> Unit,
+    onNearbyClick: () -> Unit = {},
     onSettingsClick: () -> Unit,
     onNetworkStatusClick: () -> Unit
 ) {
@@ -130,6 +132,14 @@ fun ConversationsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
+                    IconButton(onClick = onNearbyClick) {
+                        Icon(
+                            imageVector = Icons.Outlined.Radar,
+                            contentDescription = "Nearby devices",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
                     IconButton(onClick = onSettingsClick) {
                         Icon(
                             imageVector = Icons.Rounded.Settings,

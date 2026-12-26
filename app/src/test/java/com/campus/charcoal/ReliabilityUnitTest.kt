@@ -621,4 +621,44 @@ class ReliabilityUnitTest {
         assertEquals("orig-1", transport.sentMessages.single().replyToMessageId)
         assertEquals("orig-1", msgDao.items.value.values.single().replyToMessageId)
     }
+
+    @Test
+    fun textOutbox_retriesForMatchingPeerWithSameIdAndRespectsMaxRetries() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val msgDao = FakeMessageDao()
+        val outboxDao = FakeOutboxDao()
+        val transport = FakeTransport()
+        val repo = createRepo(dispatcher, msgDao = msgDao, outboxDao = outboxDao, transport = transport)
+        val peerA = DiscoveredPeer("AA:AA:AA:AA:AA:AA", "Phone A", "AA:AA:AA:AA:AA:AA", state = PeerConnectionState.CONNECTED)
+        val convA = repo.getOrCreateLiveConversationId(peerA)
+
+        // First send fails -> stored in outbox as FAILED with retryCount=1
+        transport.nextSendResult = { SendResult.Failed(it.id, "Disconnected") }
+        repo.sendMessage(convA, "Reconnect retry text")
+        advanceUntilIdle()
+
+        val msg = msgDao.items.value.values.single()
+        assertEquals(MessageStatus.FAILED.name, msg.status)
+        assertEquals(1, outboxDao.getById(msg.id)?.retryCount)
+
+        // Wrong peer must NOT flush peerA's message
+        transport.nextSendResult = { SendResult.Delivered(it.id) }
+        repo.flushPendingOutboxForPeer("BB:BB:BB:BB:BB:BB")
+        assertEquals(1, transport.sentMessages.size)
+
+        // Matching peer flushes using the EXACT SAME messageId -> DELIVERED + ACKNOWLEDGED
+        repo.flushPendingOutboxForPeer("AA:AA:AA:AA:AA:AA")
+        assertEquals(2, transport.sentMessages.size)
+        assertEquals(transport.sentMessages[0].id, transport.sentMessages[1].id)
+        assertEquals(MessageStatus.DELIVERED.name, msgDao.getById(msg.id)?.status)
+        assertEquals("ACKNOWLEDGED", outboxDao.getById(msg.id)?.status)
+
+        // Event at maxRetries must NOT be retried infinitely
+        outboxDao.upsert(
+            OutboxEventEntity("ev-maxed", convA, "AA:AA:AA:AA:AA:AA", "TEXT", "{}", "FAILED", 3, 3, "Timeout", 1L, 1L)
+        )
+        val sentBefore = transport.sentMessages.size
+        repo.flushPendingOutboxForPeer("AA:AA:AA:AA:AA:AA")
+        assertEquals(sentBefore, transport.sentMessages.size)
+    }
 }

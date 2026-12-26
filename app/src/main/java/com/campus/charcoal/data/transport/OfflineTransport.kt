@@ -12,6 +12,8 @@ interface OfflineTransport {
     fun startDiscovery()
     fun stopDiscovery()
     fun connect(peerId: String)
+    fun cancelConnection() {}
+    fun setLocalDisplayNameProvider(provider: () -> String) {}
 
     fun setIncomingMessageHandler(handler: suspend (TransportMessage) -> IncomingPersistResult)
     fun setIncomingImageHandler(handler: suspend (TransportImageMessage) -> IncomingPersistResult) {}

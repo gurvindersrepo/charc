@@ -90,6 +90,15 @@ class BluetoothRfcommTransport(
     @Volatile
     private var localAvatarProvider: (() -> TransportImageMessage?)? = null
 
+    @Volatile
+    private var localDisplayNameProvider: (() -> String)? = null
+
+    @Volatile
+    private var handshakeCompleted: Boolean = false
+
+    private var handshakeJob: Job? = null
+    private var discoveryTimeoutJob: Job? = null
+
     private data class PendingAck(
         val peerId: String,
         val deferred: CompletableDeferred<Boolean>
@@ -227,6 +236,21 @@ class BluetoothRfcommTransport(
 
     override fun setLocalAvatarProvider(provider: () -> TransportImageMessage?) {
         localAvatarProvider = provider
+    }
+
+    override fun setLocalDisplayNameProvider(provider: () -> String) {
+        localDisplayNameProvider = provider
+    }
+
+    override fun cancelConnection() {
+        connectJob?.cancel()
+        connectJob = null
+        handshakeJob?.cancel()
+        handshakeJob = null
+        closeActiveConnection(
+            nextState = PeerConnectionState.DISCONNECTED,
+            message = "Connection canceled."
+        )
     }
 
     override fun announceLocalAvatar() {
@@ -461,6 +485,15 @@ class BluetoothRfcommTransport(
             return
         }
 
+        if (_transferProgress.value.isNotEmpty()) {
+            _status.update {
+                it.copy(
+                    statusMessage = "Finish the active image transfer before scanning."
+                )
+            }
+            return
+        }
+
         ensureReceiverRegistered()
         loadBondedDevices()
 
@@ -472,6 +505,13 @@ class BluetoothRfcommTransport(
 
         val started = runCatching { btAdapter.startDiscovery() }.getOrDefault(false)
         if (started) {
+            discoveryTimeoutJob?.cancel()
+            discoveryTimeoutJob = scope.launch {
+                kotlinx.coroutines.delay(DISCOVERY_TIMEOUT_MS)
+                if (_status.value.isDiscovering) {
+                    stopDiscovery()
+                }
+            }
             _status.update { current ->
                 current.copy(
                     isDiscovering = true,
@@ -493,6 +533,8 @@ class BluetoothRfcommTransport(
 
     @SuppressLint("MissingPermission")
     override fun stopDiscovery() {
+        discoveryTimeoutJob?.cancel()
+        discoveryTimeoutJob = null
         val btAdapter = adapter ?: return
         if (!BluetoothPermissions.hasScanPermission(appContext)) return
         runCatching {
@@ -594,19 +636,38 @@ class BluetoothRfcommTransport(
 
         activeSocket = socket
         dataOut = DataOutputStream(socket.outputStream)
-        addOrUpdatePeer(peer)
+        handshakeCompleted = false
 
         _status.update { current ->
             current.copy(
-                state = PeerConnectionState.CONNECTED,
-                connectedPeer = peer,
+                state = PeerConnectionState.CONNECTING,
+                connectedPeer = null,
                 isDiscovering = false,
-                statusMessage = "Connected directly to ${peer.name}"
+                statusMessage = "Verifying Charcoal peer (${peer.name})…"
             )
         }
 
-        // Announce our cached profile picture SHA-256 on connect (no transfer unless changed!)
-        announceLocalAvatar()
+        // Send application-level CHARC handshake before promoting to CONNECTED
+        val myName = localDisplayNameProvider?.invoke()?.takeIf { it.isNotBlank() }
+            ?: _status.value.localDeviceName
+        sendJsonFrame(
+            JSONObject()
+                .put("type", JSON_TYPE_HELLO)
+                .put("protocol", PROTOCOL_VERSION)
+                .put("name", myName)
+                .toString()
+        )
+
+        handshakeJob?.cancel()
+        handshakeJob = scope.launch {
+            kotlinx.coroutines.delay(HANDSHAKE_TIMEOUT_MS)
+            if (!handshakeCompleted && activeSocket === socket) {
+                closeActiveConnection(
+                    nextState = PeerConnectionState.ERROR,
+                    message = "${peer.name} did not complete Charcoal handshake. Make sure Charcoal is open on that phone."
+                )
+            }
+        }
 
         readerJob = scope.launch {
             try {
@@ -648,6 +709,46 @@ class BluetoothRfcommTransport(
     private suspend fun handleJsonFrame(rawLine: String, peer: DiscoveredPeer) {
         val json = runCatching { JSONObject(rawLine) }.getOrNull() ?: return
         when (json.optString("type")) {
+            JSON_TYPE_HELLO, JSON_TYPE_HELLO_ACK -> {
+                val remoteVersion = json.optInt("protocol", 0)
+                if (remoteVersion != PROTOCOL_VERSION) {
+                    closeActiveConnection(
+                        nextState = PeerConnectionState.ERROR,
+                        message = "Incompatible Charcoal protocol version on ${peer.name}."
+                    )
+                    return
+                }
+                val remoteName = json.optString("name").takeIf { it.isNotBlank() } ?: peer.name
+                val verifiedPeer = peer.copy(name = remoteName, state = PeerConnectionState.CONNECTED)
+
+                if (json.optString("type") == JSON_TYPE_HELLO) {
+                    val myName = localDisplayNameProvider?.invoke()?.takeIf { it.isNotBlank() }
+                        ?: _status.value.localDeviceName
+                    sendJsonFrame(
+                        JSONObject()
+                            .put("type", JSON_TYPE_HELLO_ACK)
+                            .put("protocol", PROTOCOL_VERSION)
+                            .put("name", myName)
+                            .toString()
+                    )
+                }
+
+                if (!handshakeCompleted) {
+                    handshakeCompleted = true
+                    handshakeJob?.cancel()
+                    addOrUpdatePeer(verifiedPeer)
+                    _status.update { current ->
+                        current.copy(
+                            state = PeerConnectionState.CONNECTED,
+                            connectedPeer = verifiedPeer,
+                            isDiscovering = false,
+                            statusMessage = "Connected directly to ${verifiedPeer.name}"
+                        )
+                    }
+                    announceLocalAvatar()
+                }
+            }
+
             JSON_TYPE_ACK -> {
                 val ackedId = json.optString("id")
                 if (ackedId.isEmpty()) return
@@ -1170,6 +1271,9 @@ class BluetoothRfcommTransport(
         nextState: PeerConnectionState,
         message: String?
     ) {
+        handshakeJob?.cancel()
+        handshakeJob = null
+        handshakeCompleted = false
         readerJob?.cancel()
         readerJob = null
 
@@ -1237,6 +1341,12 @@ class BluetoothRfcommTransport(
 
         private const val PURPOSE_CHAT = "chat"
         private const val PURPOSE_AVATAR = "avatar"
+
+        private const val JSON_TYPE_HELLO = "hello"
+        private const val JSON_TYPE_HELLO_ACK = "hello_ack"
+        private const val PROTOCOL_VERSION = 1
+        private const val HANDSHAKE_TIMEOUT_MS = 5_000L
+        private const val DISCOVERY_TIMEOUT_MS = 20_000L
 
         private const val JSON_TYPE_MESSAGE = "msg"
         private const val JSON_TYPE_ACK = "ack"

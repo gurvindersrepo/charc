@@ -18,6 +18,7 @@ import com.campus.charcoal.AppContainer
 import com.campus.charcoal.ui.screens.ChatScreen
 import com.campus.charcoal.ui.screens.ConnectionStatusScreen
 import com.campus.charcoal.ui.screens.ConversationsScreen
+import com.campus.charcoal.ui.screens.NearbyScreen
 import com.campus.charcoal.ui.screens.NewConversationScreen
 import com.campus.charcoal.ui.screens.OnboardingScreen
 import com.campus.charcoal.ui.screens.ProfileSetupScreen
@@ -29,6 +30,7 @@ import com.campus.charcoal.ui.viewmodel.AppViewModel
 import com.campus.charcoal.ui.viewmodel.ChatViewModel
 import com.campus.charcoal.ui.viewmodel.ConnectionStatusViewModel
 import com.campus.charcoal.ui.viewmodel.ConversationsViewModel
+import com.campus.charcoal.ui.viewmodel.NearbyViewModel
 import com.campus.charcoal.ui.viewmodel.NewConversationViewModel
 import com.campus.charcoal.ui.viewmodel.SearchViewModel
 
@@ -154,6 +156,9 @@ fun CharcoalNavHost(
                 onProfileClick = {
                     navController.navigate(Routes.PROFILE_VIEW)
                 },
+                onNearbyClick = {
+                    navController.navigate(Routes.NEARBY)
+                },
                 onSettingsClick = {
                     navController.navigate(Routes.SETTINGS)
                 },
@@ -251,6 +256,33 @@ fun CharcoalNavHost(
                 onToggleReadReceipts = appViewModel::toggleReadReceipts,
                 onToggleRelayMessages = appViewModel::toggleRelayMessages,
                 onToggleDiscovery = appViewModel::toggleDiscovery
+            )
+        }
+
+        composable(Routes.NEARBY) {
+            val viewModel: NearbyViewModel = viewModel(
+                factory = NearbyViewModel.factory(
+                    transport = container.offlineTransport,
+                    messengerRepository = container.hybridMessengerRepository
+                )
+            )
+            val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+            NearbyScreen(
+                uiState = uiState,
+                onRefresh = viewModel::refreshEnvironment,
+                onStartDiscovery = viewModel::startDiscovery,
+                onStopDiscovery = viewModel::stopDiscovery,
+                onStartListening = viewModel::startListening,
+                onConnectPeer = viewModel::connect,
+                onCancelConnection = viewModel::cancelConnection,
+                onDisconnect = viewModel::disconnect,
+                onOpenPeerChat = { peer ->
+                    viewModel.openConversationFor(peer) { convId ->
+                        navController.navigate(Routes.chat(convId))
+                    }
+                },
+                onBack = { navController.popBackStack() }
             )
         }
 

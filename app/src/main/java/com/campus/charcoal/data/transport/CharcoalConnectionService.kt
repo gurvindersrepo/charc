@@ -16,6 +16,7 @@ import com.campus.charcoal.CharcoalApplication
 import com.campus.charcoal.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
@@ -29,6 +30,7 @@ import kotlinx.coroutines.launch
 class CharcoalConnectionService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var observerJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -64,23 +66,25 @@ class CharcoalConnectionService : Service() {
             transport.startListening()
         }
 
-        serviceScope.launch {
-            transport.observeConnectionState().collectLatest { status ->
-                val text = when (status.state) {
-                    PeerConnectionState.CONNECTED ->
-                        "Connected to ${status.connectedPeer?.name ?: "peer"}"
-                    PeerConnectionState.CONNECTING -> "Connecting to peer…"
-                    PeerConnectionState.SEARCHING -> "Scanning for nearby devices…"
-                    else -> if (status.isListening) {
-                        "Listening for nearby Charcoal peer"
-                    } else if (!status.bluetoothEnabled) {
-                        "Bluetooth turned off"
-                    } else {
-                        "Offline link standby"
+        if (observerJob?.isActive != true) {
+            observerJob = serviceScope.launch {
+                transport.observeConnectionState().collectLatest { status ->
+                    val text = when (status.state) {
+                        PeerConnectionState.CONNECTED ->
+                            "Connected to ${status.connectedPeer?.name ?: "peer"}"
+                        PeerConnectionState.CONNECTING -> "Connecting to peer…"
+                        PeerConnectionState.SEARCHING -> "Scanning for nearby devices…"
+                        else -> if (status.isListening) {
+                            "Listening for nearby Charcoal peer"
+                        } else if (!status.bluetoothEnabled) {
+                            "Bluetooth turned off"
+                        } else {
+                            "Offline link standby"
+                        }
                     }
+                    val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    manager?.notify(NOTIFICATION_ID, buildNotification(text))
                 }
-                val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                manager?.notify(NOTIFICATION_ID, buildNotification(text))
             }
         }
 
