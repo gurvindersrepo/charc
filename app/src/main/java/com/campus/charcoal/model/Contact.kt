@@ -10,7 +10,9 @@ data class Contact(
     val lastSeenLabel: String,
     val avatarColorIndex: Int,
     val hopCount: Int = 1,
-    val isTrusted: Boolean = true
+    val isTrusted: Boolean = true,
+    val avatarLocalPath: String? = null,
+    val avatarSha256: String? = null
 ) {
     val initials: String
         get() = displayName

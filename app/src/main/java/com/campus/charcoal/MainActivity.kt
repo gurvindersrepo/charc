@@ -12,6 +12,17 @@ import com.campus.charcoal.ui.theme.CharcoalTheme
 import com.campus.charcoal.ui.viewmodel.AppViewModel
 
 class MainActivity : ComponentActivity() {
+    override fun onResume() {
+        super.onResume()
+        // Automatically listen for incoming RFCOMM connections from previously connected
+        // peers whenever Bluetooth is enabled and permitted — no discoverability prompt needed.
+        val container = (application as CharcoalApplication).container
+        container.offlineTransport.refreshEnvironment()
+        if (com.campus.charcoal.data.transport.BluetoothPermissions.hasConnectPermission(this)) {
+            container.offlineTransport.startListening()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -20,7 +31,11 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val appViewModel: AppViewModel = viewModel(
-                factory = AppViewModel.factory(container.preferencesRepository)
+                factory = AppViewModel.factory(
+                    preferencesRepository = container.preferencesRepository,
+                    imageStorage = container.imageStorage,
+                    transport = container.offlineTransport
+                )
             )
             val settings by appViewModel.settings.collectAsStateWithLifecycle()
 

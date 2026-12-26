@@ -14,5 +14,7 @@ data class ContactEntity(
     val lastSeenLabel: String,
     val avatarColorIndex: Int,
     val hopCount: Int,
-    val isTrusted: Boolean
+    val isTrusted: Boolean,
+    val avatarLocalPath: String? = null,
+    val avatarSha256: String? = null
 )

@@ -5,9 +5,6 @@ import kotlinx.coroutines.flow.Flow
 /**
  * Abstraction for direct one-to-one offline messaging transports
  * (e.g., Bluetooth Classic RFCOMM, Nearby Connections, Wi-Fi Direct).
- *
- * Keeps all radio, socket, and permission-sensitive logic completely decoupled
- * from ViewModels and Jetpack Compose UI.
  */
 interface OfflineTransport {
     fun startListening()
@@ -15,11 +12,30 @@ interface OfflineTransport {
     fun startDiscovery()
     fun stopDiscovery()
     fun connect(peerId: String)
+
+    fun setIncomingMessageHandler(handler: suspend (TransportMessage) -> IncomingPersistResult)
+    fun setIncomingImageHandler(handler: suspend (TransportImageMessage) -> IncomingPersistResult) {}
+    fun setIncomingReactionHandler(handler: suspend (TransportReaction) -> Unit) {}
+    fun setIncomingAvatarMetaHandler(handler: suspend (TransportAvatarMeta) -> Boolean) {}
+    fun setIncomingAvatarReceivedHandler(handler: suspend (TransportAvatarReceived) -> Unit) {}
+    fun setLocalAvatarProvider(provider: () -> TransportImageMessage?) {}
+
     suspend fun sendMessage(
         message: TransportMessage,
-        onLocalSent: (String) -> Unit = {}
+        onLocalSent: suspend (String) -> Unit = {}
     ): SendResult
+
+    suspend fun sendImage(
+        image: TransportImageMessage,
+        onProgress: (TransferProgress) -> Unit = {},
+        onLocalSent: suspend (String) -> Unit = {}
+    ): SendResult = SendResult.Failed(image.id, "Image transfer not supported by this transport")
+
+    suspend fun sendReaction(reaction: TransportReaction): Boolean = false
+    fun announceLocalAvatar() {}
+    fun cancelTransfer(messageId: String) {}
     fun disconnect()
     fun observeConnectionState(): Flow<TransportStatus>
     fun observeIncomingMessages(): Flow<TransportMessage>
+    fun observeTransferProgress(): Flow<Map<String, TransferProgress>>
 }

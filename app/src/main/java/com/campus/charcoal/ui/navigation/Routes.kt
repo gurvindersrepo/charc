@@ -4,6 +4,7 @@ object Routes {
     const val SPLASH = "splash"
     const val ONBOARDING = "onboarding"
     const val PROFILE_SETUP = "profile_setup"
+    const val PROFILE_VIEW = "profile_view"
     const val PROFILE_EDIT = "profile_edit"
     const val CONVERSATIONS = "conversations"
     const val CHAT = "chat/{conversationId}"

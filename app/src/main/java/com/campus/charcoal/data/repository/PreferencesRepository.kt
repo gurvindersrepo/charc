@@ -38,6 +38,8 @@ class PreferencesRepository(context: Context? = null) {
             ?.putString(KEY_DEPARTMENT, profile.department)
             ?.putString(KEY_STATUS_NOTE, profile.statusNote)
             ?.putInt(KEY_AVATAR_COLOR, profile.avatarColorIndex)
+            ?.putString(KEY_AVATAR_PATH, profile.avatarLocalPath)
+            ?.putString(KEY_AVATAR_SHA256, profile.avatarSha256)
             ?.apply()
     }
 
@@ -63,7 +65,9 @@ class PreferencesRepository(context: Context? = null) {
             department = p.getString(KEY_DEPARTMENT, "").orEmpty(),
             statusNote = p.getString(KEY_STATUS_NOTE, "On campus · offline mesh ready")
                 ?: "On campus · offline mesh ready",
-            avatarColorIndex = p.getInt(KEY_AVATAR_COLOR, 0)
+            avatarColorIndex = p.getInt(KEY_AVATAR_COLOR, 0),
+            avatarLocalPath = p.getString(KEY_AVATAR_PATH, null),
+            avatarSha256 = p.getString(KEY_AVATAR_SHA256, null)
         )
     }
 
@@ -86,6 +90,8 @@ class PreferencesRepository(context: Context? = null) {
         private const val KEY_DEPARTMENT = "profile_department"
         private const val KEY_STATUS_NOTE = "profile_status_note"
         private const val KEY_AVATAR_COLOR = "profile_avatar_color"
+        private const val KEY_AVATAR_PATH = "profile_avatar_path"
+        private const val KEY_AVATAR_SHA256 = "profile_avatar_sha256"
         private const val KEY_DARK_THEME = "settings_dark_theme"
         private const val KEY_COMPACT_LIST = "settings_compact_list"
         private const val KEY_READ_RECEIPTS = "settings_read_receipts"

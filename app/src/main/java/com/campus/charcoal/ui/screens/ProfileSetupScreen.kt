@@ -1,5 +1,11 @@
 package com.campus.charcoal.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,12 +28,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -35,31 +44,84 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.campus.charcoal.model.UserProfile
 import com.campus.charcoal.ui.components.ContactAvatar
 import com.campus.charcoal.ui.theme.AvatarPalette
 import com.campus.charcoal.ui.theme.CharcoalTheme
 import com.campus.charcoal.ui.theme.Spacing
+import java.io.File
 
 @Composable
 fun ProfileSetupScreen(
     existingProfile: UserProfile,
     isEditing: Boolean,
     onBack: (() -> Unit)?,
+    onUpdateAvatar: ((Uri) -> Unit)? = null,
     onSave: (displayName: String, handle: String, department: String, statusNote: String, avatarColorIndex: Int) -> Unit
 ) {
+    val context = LocalContext.current
     var displayName by rememberSaveable { mutableStateOf(existingProfile.displayName) }
     var handle by rememberSaveable { mutableStateOf(existingProfile.handle.removePrefix("@")) }
     var department by rememberSaveable { mutableStateOf(existingProfile.department) }
     var statusNote by rememberSaveable { mutableStateOf(existingProfile.statusNote) }
     var selectedColorIndex by rememberSaveable { mutableIntStateOf(existingProfile.avatarColorIndex) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+
+    val galleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onUpdateAvatar?.invoke(uri)
+        }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingCameraUri
+        if (success && uri != null) {
+            onUpdateAvatar?.invoke(uri)
+        }
+        pendingCameraUri = null
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+            val file = File(dir, "avatar_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            pendingCameraUri = uri
+            cameraLauncher.launch(uri)
+        }
+    }
+
+    fun launchAvatarCamera() {
+        val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+            val file = File(dir, "avatar_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            pendingCameraUri = uri
+            cameraLauncher.launch(uri)
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
 
     val previewInitials = displayName
         .trim()
@@ -103,7 +165,7 @@ fun ProfileSetupScreen(
                     )
                 }
                 Text(
-                    text = if (isEditing) "Local Profile" else "Create Identity",
+                    text = if (isEditing) "Edit profile" else "Create Identity",
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onBackground
                 )
@@ -144,7 +206,8 @@ fun ProfileSetupScreen(
                 ContactAvatar(
                     initials = previewInitials,
                     colorIndex = selectedColorIndex,
-                    size = Spacing.AvatarLarge
+                    size = Spacing.AvatarLarge,
+                    avatarLocalPath = existingProfile.avatarLocalPath
                 )
                 Column {
                     Text(
@@ -161,9 +224,64 @@ fun ProfileSetupScreen(
                 }
             }
 
+            // Gallery & Camera profile picture actions (available inside Settings editing)
+            if (onUpdateAvatar != null) {
+                Spacer(modifier = Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            galleryLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(
+                            brush = SolidColor(CharcoalTheme.colors.divider)
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.PhotoLibrary,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text(
+                            "Gallery",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { launchAvatarCamera() },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(
+                            brush = SolidColor(CharcoalTheme.colors.divider)
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.PhotoCamera,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text(
+                            "Camera",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(20.dp))
 
-            // Subtle avatar tone selector
             Text(
                 text = "AVATAR TONE",
                 style = MaterialTheme.typography.labelSmall,

@@ -131,7 +131,8 @@ fun ConversationsScreen(
                         ContactAvatar(
                             initials = userProfile.initials,
                             colorIndex = userProfile.avatarColorIndex,
-                            size = 32.dp
+                            size = 32.dp,
+                            avatarLocalPath = userProfile.avatarLocalPath
                         )
                     }
                 }

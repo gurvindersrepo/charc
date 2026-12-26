@@ -102,7 +102,8 @@ fun SettingsScreen(
                 ContactAvatar(
                     initials = userProfile.initials,
                     colorIndex = userProfile.avatarColorIndex,
-                    size = 54.dp
+                    size = 54.dp,
+                    avatarLocalPath = userProfile.avatarLocalPath
                 )
                 Spacer(modifier = Modifier.width(14.dp))
                 Column(modifier = Modifier.weight(1f)) {

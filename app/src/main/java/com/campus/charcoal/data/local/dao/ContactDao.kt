@@ -23,4 +23,7 @@ interface ContactDao {
 
     @Query("UPDATE contacts SET connectionState = :state, lastSeenLabel = :lastSeen, hopCount = 0")
     suspend fun markAllConnectionState(state: String, lastSeen: String)
+
+    @Query("UPDATE contacts SET avatarLocalPath = :localPath, avatarSha256 = :sha256 WHERE id = :id")
+    suspend fun updateAvatar(id: String, localPath: String, sha256: String)
 }

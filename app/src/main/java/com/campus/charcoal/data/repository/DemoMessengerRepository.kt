@@ -47,7 +47,7 @@ class DemoMessengerRepository : MessengerRepository {
         return _conversations.map { list -> list.firstOrNull { it.id == conversationId } }
     }
 
-    override fun sendMessage(conversationId: String, text: String) {
+    override fun sendMessage(conversationId: String, text: String, replyTo: com.campus.charcoal.model.ReplyPreview?) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
 
@@ -62,7 +62,11 @@ class DemoMessengerRepository : MessengerRepository {
             timeLabel = timeLabel,
             dateGroupLabel = "Today",
             isFromMe = true,
-            status = MessageStatus.SENT // Stored locally in demo mode
+            status = MessageStatus.SENT,
+            replyToMessageId = replyTo?.messageId,
+            replyToSenderName = replyTo?.senderName,
+            replyToPreviewText = replyTo?.snippet,
+            replyToIsImage = replyTo?.isImage ?: false
         )
 
         _messagesByConversation.update { current ->
@@ -100,7 +104,7 @@ class DemoMessengerRepository : MessengerRepository {
         }
     }
 
-    override fun startOrGetConversation(contactId: String): Conversation {
+    override suspend fun startOrGetConversation(contactId: String): Conversation {
         val existing = _conversations.value.firstOrNull { it.contact.id == contactId }
         if (existing != null) return existing
 

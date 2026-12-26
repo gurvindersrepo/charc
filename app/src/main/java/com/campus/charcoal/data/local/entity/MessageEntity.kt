@@ -16,5 +16,15 @@ data class MessageEntity(
     val timestampMillis: Long,
     val dateGroupLabel: String,
     val isFromMe: Boolean,
-    val status: String
+    val status: String,
+    val errorReason: String? = null,
+    val messageType: String = "TEXT",
+    val imageLocalPath: String? = null,
+    val imageMimeType: String? = null,
+    val imageSizeBytes: Long? = null,
+    val imageSha256: String? = null,
+    val replyToMessageId: String? = null,
+    val replyToSenderName: String? = null,
+    val replyToPreviewText: String? = null,
+    val replyToIsImage: Boolean = false
 )

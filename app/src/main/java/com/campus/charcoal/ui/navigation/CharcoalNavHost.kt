@@ -21,6 +21,7 @@ import com.campus.charcoal.ui.screens.ConversationsScreen
 import com.campus.charcoal.ui.screens.NewConversationScreen
 import com.campus.charcoal.ui.screens.OnboardingScreen
 import com.campus.charcoal.ui.screens.ProfileSetupScreen
+import com.campus.charcoal.ui.screens.ProfileViewScreen
 import com.campus.charcoal.ui.screens.SearchConversationsScreen
 import com.campus.charcoal.ui.screens.SettingsScreen
 import com.campus.charcoal.ui.screens.SplashScreen
@@ -103,11 +104,22 @@ fun CharcoalNavHost(
             )
         }
 
+        composable(Routes.PROFILE_VIEW) {
+            ProfileViewScreen(
+                userProfile = userProfile,
+                onBack = { navController.popBackStack() },
+                onOpenSettings = {
+                    navController.navigate(Routes.SETTINGS)
+                }
+            )
+        }
+
         composable(Routes.PROFILE_EDIT) {
             ProfileSetupScreen(
                 existingProfile = userProfile,
                 isEditing = true,
                 onBack = { navController.popBackStack() },
+                onUpdateAvatar = appViewModel::updateProfileAvatar,
                 onSave = { name, handle, dept, note, colorIndex ->
                     appViewModel.saveProfile(name, handle, dept, note, colorIndex)
                     navController.popBackStack()
@@ -138,7 +150,7 @@ fun CharcoalNavHost(
                     navController.navigate(Routes.NEW_CONVERSATION)
                 },
                 onProfileClick = {
-                    navController.navigate(Routes.PROFILE_EDIT)
+                    navController.navigate(Routes.PROFILE_VIEW)
                 },
                 onSettingsClick = {
                     navController.navigate(Routes.SETTINGS)
@@ -158,7 +170,8 @@ fun CharcoalNavHost(
                 key = "chat_$conversationId",
                 factory = ChatViewModel.factory(
                     conversationId = conversationId,
-                    messengerRepository = container.messengerRepository
+                    messengerRepository = container.messengerRepository,
+                    transport = container.offlineTransport
                 )
             )
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -168,6 +181,14 @@ fun CharcoalNavHost(
                 onBack = { navController.popBackStack() },
                 onComposerTextChange = viewModel::onComposerTextChange,
                 onSend = viewModel::sendMessage,
+                onSendImage = viewModel::sendImage,
+                onStartReply = viewModel::startReply,
+                onClearReply = viewModel::clearReply,
+                onToggleReaction = viewModel::toggleReaction,
+                onCancelTransfer = viewModel::cancelTransfer,
+                onRetryMessage = viewModel::retryMessage,
+                onReconnectPeer = viewModel::reconnectPeer,
+                onDisconnectPeer = viewModel::disconnectPeer,
                 onToggleEmojiBar = viewModel::toggleEmojiBar,
                 onNetworkStatusClick = {
                     navController.navigate(Routes.CONNECTION_STATUS)
@@ -185,9 +206,10 @@ fun CharcoalNavHost(
                 uiState = uiState,
                 onQueryChange = viewModel::onQueryChange,
                 onContactClick = { contactId ->
-                    val conversationId = viewModel.startOrGetConversation(contactId)
-                    navController.navigate(Routes.chat(conversationId)) {
-                        popUpTo(Routes.NEW_CONVERSATION) { inclusive = true }
+                    viewModel.startOrGetConversation(contactId) { conversationId ->
+                        navController.navigate(Routes.chat(conversationId)) {
+                            popUpTo(Routes.NEW_CONVERSATION) { inclusive = true }
+                        }
                     }
                 },
                 onBack = { navController.popBackStack() }
@@ -207,8 +229,9 @@ fun CharcoalNavHost(
                     navController.navigate(Routes.chat(convId))
                 },
                 onContactClick = { contactId ->
-                    val convId = viewModel.startOrGetConversation(contactId)
-                    navController.navigate(Routes.chat(convId))
+                    viewModel.startOrGetConversation(contactId) { convId ->
+                        navController.navigate(Routes.chat(convId))
+                    }
                 },
                 onBack = { navController.popBackStack() }
             )
@@ -239,10 +262,12 @@ fun CharcoalNavHost(
             )
             val networkInfo by viewModel.networkInfo.collectAsStateWithLifecycle()
             val transportStatus by viewModel.transportStatus.collectAsStateWithLifecycle()
+            val reconnectedFailedCount by viewModel.reconnectedFailedCount.collectAsStateWithLifecycle()
 
             ConnectionStatusScreen(
                 networkInfo = networkInfo,
                 transportStatus = transportStatus,
+                reconnectedFailedCount = reconnectedFailedCount,
                 onRefresh = viewModel::refreshEnvironment,
                 onStartDiscovery = viewModel::startDiscovery,
                 onStopDiscovery = viewModel::stopDiscovery,
@@ -251,8 +276,9 @@ fun CharcoalNavHost(
                 onConnectPeer = viewModel::connect,
                 onDisconnect = viewModel::disconnect,
                 onOpenPeerChat = { peer ->
-                    val convId = viewModel.openConversationIdFor(peer)
-                    navController.navigate(Routes.chat(convId))
+                    viewModel.openConversationIdFor(peer) { convId ->
+                        navController.navigate(Routes.chat(convId))
+                    }
                 },
                 onBack = { navController.popBackStack() }
             )

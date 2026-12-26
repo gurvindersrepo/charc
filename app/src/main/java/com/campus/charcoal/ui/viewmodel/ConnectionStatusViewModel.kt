@@ -12,6 +12,7 @@ import com.campus.charcoal.model.NetworkInfo
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 
 class ConnectionStatusViewModel(
     networkStatusRepository: NetworkStatusRepository,
@@ -20,6 +21,8 @@ class ConnectionStatusViewModel(
 ) : ViewModel() {
 
     val networkInfo: StateFlow<NetworkInfo> = networkStatusRepository.networkInfo
+
+    val reconnectedFailedCount: StateFlow<Int> = messengerRepository.reconnectedFailedCount
 
     val transportStatus: StateFlow<TransportStatus> = transport.observeConnectionState()
         .stateIn(
@@ -56,8 +59,11 @@ class ConnectionStatusViewModel(
         transport.disconnect()
     }
 
-    fun openConversationIdFor(peer: DiscoveredPeer): String {
-        return messengerRepository.getOrCreateLiveConversationId(peer)
+    fun openConversationIdFor(peer: DiscoveredPeer, onReady: (String) -> Unit) {
+        viewModelScope.launch {
+            val convId = messengerRepository.getOrCreateLiveConversationId(peer)
+            onReady(convId)
+        }
     }
 
     companion object {

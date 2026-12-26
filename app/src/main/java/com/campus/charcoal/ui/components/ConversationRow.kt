@@ -58,7 +58,8 @@ fun ConversationRow(
                 initials = conversation.contact.initials,
                 colorIndex = conversation.contact.avatarColorIndex,
                 size = avatarSize,
-                connectionState = conversation.contact.connectionState
+                connectionState = conversation.contact.connectionState,
+                avatarLocalPath = conversation.contact.avatarLocalPath
             )
 
             Spacer(modifier = Modifier.width(14.dp))

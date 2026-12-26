@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 
 data class SearchUiState(
     val query: String = "",
@@ -68,8 +69,11 @@ class SearchViewModel(
         _query.value = value
     }
 
-    fun startOrGetConversation(contactId: String): String {
-        return messengerRepository.startOrGetConversation(contactId).id
+    fun startOrGetConversation(contactId: String, onReady: (String) -> Unit) {
+        viewModelScope.launch {
+            val id = messengerRepository.startOrGetConversation(contactId).id
+            onReady(id)
+        }
     }
 
     companion object {

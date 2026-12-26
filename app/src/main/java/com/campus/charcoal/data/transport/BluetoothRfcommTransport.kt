@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
+import com.campus.charcoal.data.storage.ImageStorageHelper
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,24 +27,33 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.BufferedWriter
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Direct 1-to-1 offline transport over Bluetooth Classic RFCOMM.
+ * Direct 1-to-1 offline transport over Bluetooth Classic RFCOMM using length-prefixed
+ * typed binary framing:
+ *   [1 byte frameType][4 bytes big-endian payloadLength][payload bytes]
  *
- * Requires NO internet, NO SIM, NO router, NO cloud servers, and NO Google Play Services.
- * Uses newline-delimited JSON framing with explicit application-level ACK receipts so
- * outbound messages are only marked Sent to Peer when the receiver actually acknowledges them.
+ * Supports:
+ * - Text messages with optional reply references & strict Room-confirmed ACKs
+ * - Chunked binary image transfers (16 KB raw chunks) with SHA-256 verification
+ * - Live emoji reaction sync frames
+ * - Cached profile picture sync (metadata SHA-256 check -> request only if changed -> reused binary chunk pipeline)
  */
 class BluetoothRfcommTransport(
-    context: Context
+    context: Context,
+    private val imageStorage: ImageStorageHelper = ImageStorageHelper(context)
 ) : OfflineTransport {
 
     private val appContext = context.applicationContext
@@ -59,9 +69,57 @@ class BluetoothRfcommTransport(
     private val _incomingMessages = MutableSharedFlow<TransportMessage>(extraBufferCapacity = 32)
     override fun observeIncomingMessages(): Flow<TransportMessage> = _incomingMessages.asSharedFlow()
 
-    private val pendingAcks = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
-    private val seenMessageIds = LinkedHashSet<String>()
-    private val seenLock = Any()
+    private val _transferProgress = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
+    override fun observeTransferProgress(): Flow<Map<String, TransferProgress>> = _transferProgress.asStateFlow()
+
+    @Volatile
+    private var incomingMessageHandler: (suspend (TransportMessage) -> IncomingPersistResult)? = null
+
+    @Volatile
+    private var incomingImageHandler: (suspend (TransportImageMessage) -> IncomingPersistResult)? = null
+
+    @Volatile
+    private var incomingReactionHandler: (suspend (TransportReaction) -> Unit)? = null
+
+    @Volatile
+    private var incomingAvatarMetaHandler: (suspend (TransportAvatarMeta) -> Boolean)? = null
+
+    @Volatile
+    private var incomingAvatarReceivedHandler: (suspend (TransportAvatarReceived) -> Unit)? = null
+
+    @Volatile
+    private var localAvatarProvider: (() -> TransportImageMessage?)? = null
+
+    private data class PendingAck(
+        val peerId: String,
+        val deferred: CompletableDeferred<Boolean>
+    )
+
+    private data class IncomingImageTransfer(
+        val id: String,
+        val purpose: String, // "chat" or "avatar"
+        val senderId: String,
+        val senderName: String,
+        val fileName: String,
+        val mimeType: String,
+        val totalBytes: Long,
+        val totalChunks: Int,
+        val expectedSha256: String,
+        val timestampMillis: Long,
+        val tempFile: File,
+        val outputStream: FileOutputStream,
+        val replyToMessageId: String? = null,
+        val replyToSenderName: String? = null,
+        val replyToPreviewText: String? = null,
+        val replyToIsImage: Boolean = false,
+        var receivedChunks: Int = 0,
+        var receivedBytes: Long = 0L,
+        var lastChunkIndex: Int = -1
+    )
+
+    private val pendingAcks = ConcurrentHashMap<String, PendingAck>()
+    private val incomingTransfers = ConcurrentHashMap<String, IncomingImageTransfer>()
+    private val cancelledOutboundTransfers = ConcurrentHashMap.newKeySet<String>()
     private val writeLock = Any()
 
     private var acceptJob: Job? = null
@@ -70,7 +128,7 @@ class BluetoothRfcommTransport(
 
     private var serverSocket: BluetoothServerSocket? = null
     private var activeSocket: BluetoothSocket? = null
-    private var writer: BufferedWriter? = null
+    private var dataOut: DataOutputStream? = null
 
     private var receiverRegistered = false
     private val discoveryReceiver = object : BroadcastReceiver() {
@@ -132,11 +190,83 @@ class BluetoothRfcommTransport(
                             message = "Bluetooth is turned off."
                         )
                         stopListening()
+                    } else {
+                        // Automatically resume RFCOMM listening so previously connected peers
+                        // can reconnect directly without making the phone discoverable again.
+                        startListening()
                     }
                     _status.update { it.copy(bluetoothEnabled = enabled) }
                 }
             }
         }
+    }
+
+    init {
+        imageStorage.cleanupStaleTempFiles()
+    }
+
+    override fun setIncomingMessageHandler(handler: suspend (TransportMessage) -> IncomingPersistResult) {
+        incomingMessageHandler = handler
+    }
+
+    override fun setIncomingImageHandler(handler: suspend (TransportImageMessage) -> IncomingPersistResult) {
+        incomingImageHandler = handler
+    }
+
+    override fun setIncomingReactionHandler(handler: suspend (TransportReaction) -> Unit) {
+        incomingReactionHandler = handler
+    }
+
+    override fun setIncomingAvatarMetaHandler(handler: suspend (TransportAvatarMeta) -> Boolean) {
+        incomingAvatarMetaHandler = handler
+    }
+
+    override fun setIncomingAvatarReceivedHandler(handler: suspend (TransportAvatarReceived) -> Unit) {
+        incomingAvatarReceivedHandler = handler
+    }
+
+    override fun setLocalAvatarProvider(provider: () -> TransportImageMessage?) {
+        localAvatarProvider = provider
+    }
+
+    override fun announceLocalAvatar() {
+        val avatar = localAvatarProvider?.invoke() ?: return
+        if (activeSocket == null || dataOut == null) return
+        scope.launch {
+            sendJsonFrame(
+                JSONObject()
+                    .put("type", JSON_TYPE_AVATAR_META)
+                    .put("displayName", avatar.senderName)
+                    .put("sha256", avatar.sha256)
+                    .put("sizeBytes", avatar.sizeBytes)
+                    .toString()
+            )
+        }
+    }
+
+    override suspend fun sendReaction(reaction: TransportReaction): Boolean = withContext(Dispatchers.IO) {
+        if (activeSocket == null || dataOut == null) return@withContext false
+        sendJsonFrame(
+            JSONObject()
+                .put("type", JSON_TYPE_REACTION)
+                .put("messageId", reaction.messageId)
+                .put("senderId", reaction.senderId)
+                .put("emoji", reaction.emoji)
+                .put("ts", reaction.timestampMillis)
+                .toString()
+        )
+    }
+
+    override fun cancelTransfer(messageId: String) {
+        cancelledOutboundTransfers.add(messageId)
+        abortIncomingTransfer(messageId)
+        sendJsonFrame(
+            JSONObject()
+                .put("type", JSON_TYPE_IMG_CANCEL)
+                .put("id", messageId)
+                .toString()
+        )
+        clearProgress(messageId)
     }
 
     private fun initialStatus(): TransportStatus {
@@ -439,11 +569,10 @@ class BluetoothRfcommTransport(
     }
 
     private fun handleConnectedSocket(socket: BluetoothSocket, peer: DiscoveredPeer) {
-        // Close any previous socket before promoting the new 1-to-1 connection
         closeActiveConnection(nextState = PeerConnectionState.CONNECTING, message = null)
 
         activeSocket = socket
-        writer = BufferedWriter(OutputStreamWriter(socket.outputStream, StandardCharsets.UTF_8))
+        dataOut = DataOutputStream(socket.outputStream)
         addOrUpdatePeer(peer)
 
         _status.update { current ->
@@ -455,13 +584,33 @@ class BluetoothRfcommTransport(
             )
         }
 
+        // Announce our cached profile picture SHA-256 on connect (no transfer unless changed!)
+        announceLocalAvatar()
+
         readerJob = scope.launch {
             try {
-                val reader = BufferedReader(InputStreamReader(socket.inputStream, StandardCharsets.UTF_8))
+                val dataIn = DataInputStream(socket.inputStream)
                 while (true) {
-                    val line = reader.readLine() ?: break
-                    handleIncomingFrame(line, peer)
+                    val frameType = dataIn.readUnsignedByte()
+                    val length = dataIn.readInt()
+                    if (length < 0 || length > MAX_FRAME_BYTES) {
+                        throw IOException("Invalid frame length: $length")
+                    }
+                    val payload = ByteArray(length)
+                    dataIn.readFully(payload)
+
+                    when (frameType) {
+                        FRAME_JSON -> {
+                            val rawJson = String(payload, StandardCharsets.UTF_8)
+                            handleJsonFrame(rawJson, peer)
+                        }
+
+                        FRAME_IMG_CHUNK -> {
+                            handleBinaryImageChunk(payload)
+                        }
+                    }
                 }
+            } catch (e: EOFException) {
                 closeActiveConnection(
                     nextState = PeerConnectionState.DISCONNECTED,
                     message = "${peer.name} disconnected."
@@ -475,86 +624,274 @@ class BluetoothRfcommTransport(
         }
     }
 
-    private suspend fun handleIncomingFrame(rawLine: String, peer: DiscoveredPeer) {
+    private suspend fun handleJsonFrame(rawLine: String, peer: DiscoveredPeer) {
         val json = runCatching { JSONObject(rawLine) }.getOrNull() ?: return
         when (json.optString("type")) {
-            FRAME_TYPE_ACK -> {
+            JSON_TYPE_ACK -> {
                 val ackedId = json.optString("id")
-                if (ackedId.isNotEmpty()) {
-                    pendingAcks.remove(ackedId)?.complete(true)
+                if (ackedId.isEmpty()) return
+                val pending = pendingAcks[ackedId] ?: return
+                if (pending.peerId == peer.id) {
+                    pendingAcks.remove(ackedId)?.deferred?.complete(true)
                 }
             }
 
-            FRAME_TYPE_MESSAGE -> {
+            JSON_TYPE_MESSAGE -> {
                 val id = json.optString("id").takeIf { it.isNotBlank() } ?: return
                 val text = json.optString("text")
                 if (text.isBlank()) return
-
-                // Always ACK receipt back to the sender (even on duplicate re-send)
-                sendRawFrame(
-                    JSONObject()
-                        .put("type", FRAME_TYPE_ACK)
-                        .put("id", id)
-                        .toString()
-                )
-
-                val isNew = synchronized(seenLock) {
-                    if (seenMessageIds.contains(id)) {
-                        false
-                    } else {
-                        seenMessageIds.add(id)
-                        if (seenMessageIds.size > MAX_SEEN_IDS) {
-                            val oldest = seenMessageIds.iterator().next()
-                            seenMessageIds.remove(oldest)
-                        }
-                        true
-                    }
-                }
-                if (!isNew) return
 
                 val msg = TransportMessage(
                     id = id,
                     senderId = peer.id,
                     senderName = json.optString("senderName").ifBlank { peer.name },
                     text = text,
+                    timestampMillis = json.optLong("ts", System.currentTimeMillis()),
+                    replyToMessageId = json.optString("replyToId").takeIf { it.isNotBlank() },
+                    replyToSenderName = json.optString("replyToSender").takeIf { it.isNotBlank() },
+                    replyToPreviewText = json.optString("replyToPreview").takeIf { it.isNotBlank() },
+                    replyToIsImage = json.optBoolean("replyToIsImage", false)
+                )
+
+                val handler = incomingMessageHandler
+                val persistResult = if (handler != null) {
+                    runCatching { handler(msg) }.getOrDefault(IncomingPersistResult.FAILED)
+                } else {
+                    IncomingPersistResult.FAILED
+                }
+
+                when (persistResult) {
+                    IncomingPersistResult.PERSISTED -> {
+                        sendAck(id)
+                        _incomingMessages.emit(msg)
+                    }
+
+                    IncomingPersistResult.DUPLICATE_EXISTS -> {
+                        sendAck(id)
+                    }
+
+                    IncomingPersistResult.FAILED -> Unit
+                }
+            }
+
+            JSON_TYPE_REACTION -> {
+                val messageId = json.optString("messageId").takeIf { it.isNotBlank() } ?: return
+                val emoji = json.optString("emoji")
+                val reaction = TransportReaction(
+                    messageId = messageId,
+                    senderId = peer.id,
+                    emoji = emoji,
                     timestampMillis = json.optLong("ts", System.currentTimeMillis())
                 )
-                _incomingMessages.emit(msg)
+                incomingReactionHandler?.invoke(reaction)
             }
+
+            JSON_TYPE_AVATAR_META -> {
+                val sha256 = json.optString("sha256").takeIf { it.isNotBlank() } ?: return
+                val meta = TransportAvatarMeta(
+                    peerId = peer.id,
+                    displayName = json.optString("displayName").ifBlank { peer.name },
+                    sha256 = sha256,
+                    sizeBytes = json.optLong("sizeBytes", 0L)
+                )
+                val needsDownload = incomingAvatarMetaHandler?.invoke(meta) ?: false
+                if (needsDownload) {
+                    sendJsonFrame(JSONObject().put("type", JSON_TYPE_AVATAR_REQUEST).toString())
+                }
+            }
+
+            JSON_TYPE_AVATAR_REQUEST -> {
+                val localAvatar = localAvatarProvider?.invoke() ?: return
+                scope.launch {
+                    streamBinaryImage(
+                        image = localAvatar,
+                        purpose = PURPOSE_AVATAR,
+                        awaitAck = false,
+                        onProgress = {},
+                        onLocalSent = {}
+                    )
+                }
+            }
+
+            JSON_TYPE_IMG_START -> {
+                val id = json.optString("id").takeIf { it.isNotBlank() } ?: return
+                val purpose = json.optString("purpose").ifBlank { PURPOSE_CHAT }
+                val totalBytes = json.optLong("totalBytes", -1L)
+                val totalChunks = json.optInt("totalChunks", -1)
+                val sha256 = json.optString("sha256").takeIf { it.isNotBlank() } ?: return
+                if (totalBytes <= 0L || totalBytes > MAX_IMAGE_BYTES || totalChunks <= 0) return
+
+                abortIncomingTransfer(id)
+
+                val tempFile = imageStorage.tempFileFor(id)
+                val stream = runCatching { FileOutputStream(tempFile, false) }.getOrNull() ?: return
+                incomingTransfers[id] = IncomingImageTransfer(
+                    id = id,
+                    purpose = purpose,
+                    senderId = peer.id,
+                    senderName = json.optString("senderName").ifBlank { peer.name },
+                    fileName = json.optString("fileName").ifBlank { "$id.jpg" },
+                    mimeType = json.optString("mimeType").ifBlank { "image/jpeg" },
+                    totalBytes = totalBytes,
+                    totalChunks = totalChunks,
+                    expectedSha256 = sha256,
+                    timestampMillis = json.optLong("ts", System.currentTimeMillis()),
+                    tempFile = tempFile,
+                    outputStream = stream,
+                    replyToMessageId = json.optString("replyToId").takeIf { it.isNotBlank() },
+                    replyToSenderName = json.optString("replyToSender").takeIf { it.isNotBlank() },
+                    replyToPreviewText = json.optString("replyToPreview").takeIf { it.isNotBlank() },
+                    replyToIsImage = json.optBoolean("replyToIsImage", false)
+                )
+                if (purpose == PURPOSE_CHAT) {
+                    updateProgress(id, 0L, totalBytes)
+                }
+            }
+
+            JSON_TYPE_IMG_COMPLETE -> {
+                val id = json.optString("id").takeIf { it.isNotBlank() } ?: return
+                val transfer = incomingTransfers.remove(id) ?: return
+                runCatching {
+                    transfer.outputStream.flush()
+                    transfer.outputStream.close()
+                }
+                clearProgress(id)
+
+                if (transfer.receivedChunks != transfer.totalChunks || transfer.receivedBytes != transfer.totalBytes) {
+                    imageStorage.deleteTempFile(id)
+                    return
+                }
+
+                if (transfer.purpose == PURPOSE_AVATAR) {
+                    val verifiedAvatar = imageStorage.verifyAndCommitAvatarTempFile(
+                        transferId = id,
+                        peerAddress = transfer.senderId,
+                        expectedSha256 = transfer.expectedSha256
+                    ) ?: return
+
+                    incomingAvatarReceivedHandler?.invoke(
+                        TransportAvatarReceived(
+                            peerId = transfer.senderId,
+                            localPath = verifiedAvatar.localPath,
+                            sha256 = verifiedAvatar.sha256
+                        )
+                    )
+                    return
+                }
+
+                val verified = imageStorage.verifyAndCommitTempFile(id, transfer.expectedSha256)
+                    ?: return
+
+                val imageMsg = TransportImageMessage(
+                    id = transfer.id,
+                    senderId = transfer.senderId,
+                    senderName = transfer.senderName,
+                    localPath = verified.localPath,
+                    fileName = verified.fileName,
+                    mimeType = verified.mimeType,
+                    sizeBytes = verified.sizeBytes,
+                    sha256 = verified.sha256,
+                    timestampMillis = transfer.timestampMillis,
+                    replyToMessageId = transfer.replyToMessageId,
+                    replyToSenderName = transfer.replyToSenderName,
+                    replyToPreviewText = transfer.replyToPreviewText,
+                    replyToIsImage = transfer.replyToIsImage
+                )
+
+                val handler = incomingImageHandler
+                val persistResult = if (handler != null) {
+                    runCatching { handler(imageMsg) }.getOrDefault(IncomingPersistResult.FAILED)
+                } else {
+                    IncomingPersistResult.FAILED
+                }
+
+                if (persistResult == IncomingPersistResult.PERSISTED ||
+                    persistResult == IncomingPersistResult.DUPLICATE_EXISTS
+                ) {
+                    sendAck(id)
+                }
+            }
+
+            JSON_TYPE_IMG_CANCEL -> {
+                val id = json.optString("id").takeIf { it.isNotBlank() } ?: return
+                abortIncomingTransfer(id)
+                clearProgress(id)
+            }
+        }
+    }
+
+    private fun handleBinaryImageChunk(payload: ByteArray) {
+        val input = DataInputStream(ByteArrayInputStream(payload))
+        val id = runCatching { input.readUTF() }.getOrNull() ?: return
+        val chunkIndex = runCatching { input.readInt() }.getOrNull() ?: return
+        val totalChunks = runCatching { input.readInt() }.getOrNull() ?: return
+        val chunkSize = runCatching { input.readInt() }.getOrNull() ?: return
+
+        val transfer = incomingTransfers[id] ?: return
+        if (totalChunks != transfer.totalChunks || chunkSize <= 0 || chunkSize > CHUNK_SIZE_BYTES * 2) {
+            abortIncomingTransfer(id)
+            return
+        }
+        if (chunkIndex != transfer.lastChunkIndex + 1) {
+            if (chunkIndex <= transfer.lastChunkIndex) return
+            abortIncomingTransfer(id)
+            return
+        }
+
+        val chunkBytes = ByteArray(chunkSize)
+        try {
+            input.readFully(chunkBytes)
+            transfer.outputStream.write(chunkBytes)
+            transfer.lastChunkIndex = chunkIndex
+            transfer.receivedChunks += 1
+            transfer.receivedBytes += chunkSize.toLong()
+            if (transfer.purpose == PURPOSE_CHAT) {
+                updateProgress(id, transfer.receivedBytes, transfer.totalBytes)
+            }
+        } catch (e: IOException) {
+            abortIncomingTransfer(id)
+            clearProgress(id)
         }
     }
 
     override suspend fun sendMessage(
         message: TransportMessage,
-        onLocalSent: (String) -> Unit
+        onLocalSent: suspend (String) -> Unit
     ): SendResult = withContext(Dispatchers.IO) {
         val currentSocket = activeSocket
-        if (currentSocket == null || !currentSocket.isConnected || writer == null) {
-            return@withContext SendResult.Failed(message.id, "No peer connected")
+        val connectedPeer = _status.value.connectedPeer
+        if (currentSocket == null || !currentSocket.isConnected || dataOut == null || connectedPeer == null) {
+            return@withContext SendResult.Failed(message.id, "Not connected to peer")
         }
         if (message.text.isBlank()) {
             return@withContext SendResult.Failed(message.id, "Empty message")
         }
 
         val ackDeferred = CompletableDeferred<Boolean>()
-        pendingAcks[message.id] = ackDeferred
+        pendingAcks[message.id] = PendingAck(peerId = connectedPeer.id, deferred = ackDeferred)
 
         val frame = JSONObject()
-            .put("type", FRAME_TYPE_MESSAGE)
+            .put("type", JSON_TYPE_MESSAGE)
             .put("id", message.id)
             .put("senderId", message.senderId)
             .put("senderName", message.senderName)
             .put("text", message.text)
             .put("ts", message.timestampMillis)
+            .apply {
+                if (!message.replyToMessageId.isNullOrBlank()) {
+                    put("replyToId", message.replyToMessageId)
+                    put("replyToSender", message.replyToSenderName.orEmpty())
+                    put("replyToPreview", message.replyToPreviewText.orEmpty())
+                    put("replyToIsImage", message.replyToIsImage)
+                }
+            }
             .toString()
 
-        val wrote = sendRawFrame(frame)
-        if (!wrote) {
+        if (!sendJsonFrame(frame)) {
             pendingAcks.remove(message.id)
-            return@withContext SendResult.Failed(message.id, "Write failed (disconnected)")
+            return@withContext SendResult.Failed(message.id, "Write failed (connection lost)")
         }
 
-        // Local socket transmission succeeded; receiver has NOT acknowledged yet.
         onLocalSent(message.id)
 
         val ackReceived = withTimeoutOrNull(ACK_TIMEOUT_MS) {
@@ -565,21 +902,224 @@ class BluetoothRfcommTransport(
         if (ackReceived) {
             SendResult.Delivered(message.id)
         } else {
-            SendResult.Failed(message.id, "No acknowledgement from peer")
+            val reason = if (activeSocket == null || _status.value.connectedPeer == null) {
+                "Disconnected before acknowledgement"
+            } else {
+                "Timed out waiting for acknowledgement"
+            }
+            SendResult.Failed(message.id, reason)
         }
     }
 
-    private fun sendRawFrame(jsonLine: String): Boolean {
-        val out = writer ?: return false
+    override suspend fun sendImage(
+        image: TransportImageMessage,
+        onProgress: (TransferProgress) -> Unit,
+        onLocalSent: suspend (String) -> Unit
+    ): SendResult = streamBinaryImage(
+        image = image,
+        purpose = PURPOSE_CHAT,
+        awaitAck = true,
+        onProgress = onProgress,
+        onLocalSent = onLocalSent
+    )
+
+    private suspend fun streamBinaryImage(
+        image: TransportImageMessage,
+        purpose: String,
+        awaitAck: Boolean,
+        onProgress: (TransferProgress) -> Unit,
+        onLocalSent: suspend (String) -> Unit
+    ): SendResult = withContext(Dispatchers.IO) {
+        val currentSocket = activeSocket
+        val connectedPeer = _status.value.connectedPeer
+        if (currentSocket == null || !currentSocket.isConnected || dataOut == null || connectedPeer == null) {
+            return@withContext SendResult.Failed(image.id, "Not connected to peer")
+        }
+
+        val file = File(image.localPath)
+        if (!file.exists() || file.length() <= 0L) {
+            return@withContext SendResult.Failed(image.id, "Local image file missing")
+        }
+        val totalBytes = file.length()
+        if (totalBytes > MAX_IMAGE_BYTES) {
+            return@withContext SendResult.Failed(image.id, "Image exceeds 10 MB offline limit")
+        }
+        val totalChunks = ((totalBytes + CHUNK_SIZE_BYTES - 1) / CHUNK_SIZE_BYTES).toInt()
+
+        cancelledOutboundTransfers.remove(image.id)
+        val ackDeferred = if (awaitAck) {
+            CompletableDeferred<Boolean>().also {
+                pendingAcks[image.id] = PendingAck(peerId = connectedPeer.id, deferred = it)
+            }
+        } else {
+            null
+        }
+
+        val startFrame = JSONObject()
+            .put("type", JSON_TYPE_IMG_START)
+            .put("purpose", purpose)
+            .put("id", image.id)
+            .put("senderId", image.senderId)
+            .put("senderName", image.senderName)
+            .put("fileName", image.fileName)
+            .put("mimeType", image.mimeType)
+            .put("totalBytes", totalBytes)
+            .put("totalChunks", totalChunks)
+            .put("sha256", image.sha256)
+            .put("ts", image.timestampMillis)
+            .apply {
+                if (!image.replyToMessageId.isNullOrBlank()) {
+                    put("replyToId", image.replyToMessageId)
+                    put("replyToSender", image.replyToSenderName.orEmpty())
+                    put("replyToPreview", image.replyToPreviewText.orEmpty())
+                    put("replyToIsImage", image.replyToIsImage)
+                }
+            }
+            .toString()
+
+        if (!sendJsonFrame(startFrame)) {
+            pendingAcks.remove(image.id)
+            return@withContext SendResult.Failed(image.id, "Failed to start image transfer")
+        }
+
+        try {
+            var bytesSent = 0L
+            var chunkIndex = 0
+            val buffer = ByteArray(CHUNK_SIZE_BYTES)
+            if (purpose == PURPOSE_CHAT) {
+                updateProgress(image.id, 0L, totalBytes)
+                onProgress(TransferProgress(image.id, 0L, totalBytes))
+            }
+
+            FileInputStream(file).use { input ->
+                var read = input.read(buffer)
+                while (read != -1) {
+                    if (cancelledOutboundTransfers.remove(image.id)) {
+                        pendingAcks.remove(image.id)
+                        clearProgress(image.id)
+                        return@withContext SendResult.Failed(image.id, "Transfer canceled")
+                    }
+
+                    val chunkPacket = buildChunkPacket(image.id, chunkIndex, totalChunks, buffer, read)
+                    if (!sendTypedFrame(FRAME_IMG_CHUNK, chunkPacket)) {
+                        pendingAcks.remove(image.id)
+                        clearProgress(image.id)
+                        return@withContext SendResult.Failed(image.id, "Connection lost during transfer")
+                    }
+
+                    bytesSent += read.toLong()
+                    chunkIndex += 1
+                    if (purpose == PURPOSE_CHAT) {
+                        val progress = TransferProgress(image.id, bytesSent, totalBytes)
+                        updateProgress(image.id, bytesSent, totalBytes)
+                        onProgress(progress)
+                    }
+
+                    read = input.read(buffer)
+                }
+            }
+
+            val completeFrame = JSONObject()
+                .put("type", JSON_TYPE_IMG_COMPLETE)
+                .put("id", image.id)
+                .toString()
+
+            if (!sendJsonFrame(completeFrame)) {
+                pendingAcks.remove(image.id)
+                clearProgress(image.id)
+                return@withContext SendResult.Failed(image.id, "Connection lost finalizing transfer")
+            }
+
+            clearProgress(image.id)
+            onLocalSent(image.id)
+
+            if (ackDeferred == null) {
+                return@withContext SendResult.Delivered(image.id)
+            }
+
+            val ackReceived = withTimeoutOrNull(IMAGE_ACK_TIMEOUT_MS) {
+                ackDeferred.await()
+            } == true
+
+            pendingAcks.remove(image.id)
+            if (ackReceived) {
+                SendResult.Delivered(image.id)
+            } else {
+                val reason = if (activeSocket == null || _status.value.connectedPeer == null) {
+                    "Disconnected before verification"
+                } else {
+                    "Peer did not verify image receipt"
+                }
+                SendResult.Failed(image.id, reason)
+            }
+        } catch (e: IOException) {
+            pendingAcks.remove(image.id)
+            clearProgress(image.id)
+            SendResult.Failed(image.id, "Error reading or sending image")
+        }
+    }
+
+    private fun buildChunkPacket(
+        transferId: String,
+        chunkIndex: Int,
+        totalChunks: Int,
+        buffer: ByteArray,
+        size: Int
+    ): ByteArray {
+        val baos = ByteArrayOutputStream(transferId.length + 16 + size)
+        val out = DataOutputStream(baos)
+        out.writeUTF(transferId)
+        out.writeInt(chunkIndex)
+        out.writeInt(totalChunks)
+        out.writeInt(size)
+        out.write(buffer, 0, size)
+        out.flush()
+        return baos.toByteArray()
+    }
+
+    private fun sendAck(messageId: String) {
+        sendJsonFrame(
+            JSONObject()
+                .put("type", JSON_TYPE_ACK)
+                .put("id", messageId)
+                .toString()
+        )
+    }
+
+    private fun sendJsonFrame(json: String): Boolean {
+        return sendTypedFrame(FRAME_JSON, json.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun sendTypedFrame(frameType: Int, payload: ByteArray): Boolean {
+        val out = dataOut ?: return false
         return synchronized(writeLock) {
             try {
-                out.write(jsonLine)
-                out.newLine()
+                out.writeByte(frameType)
+                out.writeInt(payload.size)
+                out.write(payload)
                 out.flush()
                 true
             } catch (e: IOException) {
                 false
             }
+        }
+    }
+
+    private fun abortIncomingTransfer(id: String) {
+        val transfer = incomingTransfers.remove(id) ?: return
+        runCatching { transfer.outputStream.close() }
+        imageStorage.deleteTempFile(id)
+    }
+
+    private fun updateProgress(messageId: String, transferred: Long, total: Long) {
+        _transferProgress.update { current ->
+            current + (messageId to TransferProgress(messageId, transferred, total))
+        }
+    }
+
+    private fun clearProgress(messageId: String) {
+        _transferProgress.update { current ->
+            if (current.containsKey(messageId)) current - messageId else current
         }
     }
 
@@ -601,14 +1141,17 @@ class BluetoothRfcommTransport(
 
         val currentSocket = activeSocket
         activeSocket = null
-        writer = null
+        dataOut = null
         runCatching { currentSocket?.close() }
 
-        // Fail any pending ACKs immediately so bubbles turn Failed instead of hanging
+        val incomingKeys = incomingTransfers.keys.toList()
+        incomingKeys.forEach { abortIncomingTransfer(it) }
+        _transferProgress.value = emptyMap()
+
         val iterator = pendingAcks.entries.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
-            entry.value.complete(false)
+            entry.value.deferred.complete(false)
             iterator.remove()
         }
 
@@ -654,9 +1197,26 @@ class BluetoothRfcommTransport(
     companion object {
         private const val SERVICE_NAME = "CharcoalOfflineChat"
         private val SERVICE_UUID: UUID = UUID.fromString("7b6f2a30-4c91-4d2e-9a1f-8f4d9c2b10a1")
-        private const val FRAME_TYPE_MESSAGE = "msg"
-        private const val FRAME_TYPE_ACK = "ack"
+
+        private const val FRAME_JSON = 0x01
+        private const val FRAME_IMG_CHUNK = 0x02
+
+        private const val PURPOSE_CHAT = "chat"
+        private const val PURPOSE_AVATAR = "avatar"
+
+        private const val JSON_TYPE_MESSAGE = "msg"
+        private const val JSON_TYPE_ACK = "ack"
+        private const val JSON_TYPE_REACTION = "reaction"
+        private const val JSON_TYPE_AVATAR_META = "avatar_meta"
+        private const val JSON_TYPE_AVATAR_REQUEST = "avatar_request"
+        private const val JSON_TYPE_IMG_START = "img_start"
+        private const val JSON_TYPE_IMG_COMPLETE = "img_complete"
+        private const val JSON_TYPE_IMG_CANCEL = "img_cancel"
+
+        private const val CHUNK_SIZE_BYTES = 16 * 1024
+        private const val MAX_IMAGE_BYTES = 10L * 1024L * 1024L
+        private const val MAX_FRAME_BYTES = 2 * 1024 * 1024
         private const val ACK_TIMEOUT_MS = 8_000L
-        private const val MAX_SEEN_IDS = 500
+        private const val IMAGE_ACK_TIMEOUT_MS = 25_000L
     }
 }

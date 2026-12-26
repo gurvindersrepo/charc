@@ -69,6 +69,7 @@ import com.campus.charcoal.ui.theme.Spacing
 fun ConnectionStatusScreen(
     networkInfo: NetworkInfo,
     transportStatus: TransportStatus,
+    reconnectedFailedCount: Int = 0,
     onRefresh: () -> Unit,
     onStartDiscovery: () -> Unit,
     onStopDiscovery: () -> Unit,
@@ -219,6 +220,14 @@ fun ConnectionStatusScreen(
                 // Primary actions
                 if (transportStatus.connectedPeer != null) {
                     val peer = transportStatus.connectedPeer
+                    if (reconnectedFailedCount > 0) {
+                        Text(
+                            text = "$reconnectedFailedCount failed/pending message(s) preserved in chat. Open chat and tap a failed message to retry.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CharcoalTheme.colors.statusRelayed,
+                            modifier = Modifier.padding(bottom = 12.dp)
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
