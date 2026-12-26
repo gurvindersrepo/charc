@@ -1,7 +1,12 @@
 package com.campus.charcoal.ui.screens
 
+import android.bluetooth.BluetoothAdapter
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,21 +25,40 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.Bluetooth
+import androidx.compose.material.icons.outlined.BluetoothConnected
 import androidx.compose.material.icons.outlined.BluetoothDisabled
-import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.automirrored.outlined.BluetoothSearching
 import androidx.compose.material.icons.outlined.Memory
-import androidx.compose.material.icons.outlined.WifiOff
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.campus.charcoal.data.transport.BluetoothPermissions
+import com.campus.charcoal.data.transport.DiscoveredPeer
+import com.campus.charcoal.data.transport.PeerConnectionState
+import com.campus.charcoal.data.transport.TransportStatus
+import com.campus.charcoal.model.ConnectionState
 import com.campus.charcoal.model.NetworkInfo
 import com.campus.charcoal.ui.components.ConnectionBadge
 import com.campus.charcoal.ui.components.MeshRingGlyph
@@ -44,8 +68,57 @@ import com.campus.charcoal.ui.theme.Spacing
 @Composable
 fun ConnectionStatusScreen(
     networkInfo: NetworkInfo,
+    transportStatus: TransportStatus,
+    onRefresh: () -> Unit,
+    onStartDiscovery: () -> Unit,
+    onStopDiscovery: () -> Unit,
+    onStartListening: () -> Unit,
+    onStopListening: () -> Unit,
+    onConnectPeer: (String) -> Unit,
+    onDisconnect: () -> Unit,
+    onOpenPeerChat: (DiscoveredPeer) -> Unit,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
+    var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        onRefresh()
+        if (results.values.all { it }) {
+            pendingAction?.invoke()
+        }
+        pendingAction = null
+    }
+
+    val discoverableLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        onRefresh()
+        onStartListening()
+    }
+
+    LaunchedEffect(Unit) {
+        onRefresh()
+    }
+
+    fun runWithPermissions(action: () -> Unit) {
+        if (BluetoothPermissions.hasAllPermissions(context)) {
+            onRefresh()
+            action()
+        } else {
+            pendingAction = action
+            permissionLauncher.launch(BluetoothPermissions.requiredPermissions())
+        }
+    }
+
+    val badgeConnectionState = when (transportStatus.state) {
+        PeerConnectionState.CONNECTED -> ConnectionState.DIRECT
+        PeerConnectionState.SEARCHING, PeerConnectionState.CONNECTING -> ConnectionState.SEARCHING
+        PeerConnectionState.AVAILABLE, PeerConnectionState.DISCONNECTED, PeerConnectionState.ERROR -> ConnectionState.OFFLINE
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -68,7 +141,7 @@ fun ConnectionStatusScreen(
                 )
             }
             Text(
-                text = "Offline network",
+                text = "Offline connection",
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.onBackground
             )
@@ -80,7 +153,7 @@ fun ConnectionStatusScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = Spacing.ScreenHorizontal, vertical = 12.dp)
         ) {
-            // Clean status overview surface
+            // Live status overview surface
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -98,47 +171,222 @@ fun ConnectionStatusScreen(
                         MeshRingGlyph(size = 20.dp)
                         Spacer(modifier = Modifier.width(10.dp))
                         Text(
-                            text = "Mesh engine standby",
+                            text = "Bluetooth RFCOMM",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onBackground
                         )
                     }
-                    ConnectionBadge(state = networkInfo.meshStatus)
+                    ConnectionBadge(
+                        state = badgeConnectionState,
+                        customLabel = transportStatus.state.label
+                    )
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 Text(
-                    text = networkInfo.transportSummary,
+                    text = transportStatus.statusMessage ?: networkInfo.transportSummary,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (transportStatus.state == PeerConnectionState.ERROR) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
                 )
 
-                Spacer(modifier = Modifier.height(18.dp))
+                Spacer(modifier = Modifier.height(16.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(24.dp)
                 ) {
                     MetricItem(
-                        label = "NEARBY PEERS",
-                        value = networkInfo.nearbyPeersCount.toString()
+                        label = "DEVICES",
+                        value = transportStatus.discoveredPeers.size.toString()
                     )
                     MetricItem(
-                        label = "ACTIVE HOPS",
-                        value = networkInfo.activeHopsCount.toString()
+                        label = "LISTENING",
+                        value = if (transportStatus.isListening) "On" else "Off"
                     )
                     MetricItem(
-                        label = "MODE",
-                        value = if (networkInfo.isDemoMode) "UI Preview" else "Live"
+                        label = "BLUETOOTH",
+                        value = if (transportStatus.bluetoothEnabled) "On" else "Off"
                     )
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                // Primary actions
+                if (transportStatus.connectedPeer != null) {
+                    val peer = transportStatus.connectedPeer
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = { onOpenPeerChat(peer) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CharcoalTheme.colors.accent,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            )
+                        ) {
+                            Text("Open chat", style = MaterialTheme.typography.labelLarge)
+                        }
+                        OutlinedButton(
+                            onClick = onDisconnect,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(
+                                brush = SolidColor(CharcoalTheme.colors.divider)
+                            )
+                        ) {
+                            Text(
+                                "Disconnect",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onBackground
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                if (transportStatus.isDiscovering) {
+                                    onStopDiscovery()
+                                } else {
+                                    runWithPermissions(onStartDiscovery)
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CharcoalTheme.colors.accent,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            )
+                        ) {
+                            if (transportStatus.isDiscovering) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Stop scan", style = MaterialTheme.typography.labelLarge)
+                            } else {
+                                Text("Scan devices", style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                if (transportStatus.isListening) {
+                                    onStopListening()
+                                } else {
+                                    runWithPermissions {
+                                        onStartListening()
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(
+                                brush = SolidColor(CharcoalTheme.colors.divider)
+                            )
+                        ) {
+                            Text(
+                                text = if (transportStatus.isListening) "Stop listen" else "Listen",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onBackground
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedButton(
+                        onClick = {
+                            runWithPermissions {
+                                val intent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+                                    putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
+                                }
+                                discoverableLauncher.launch(intent)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(
+                            brush = SolidColor(CharcoalTheme.colors.divider)
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Visibility,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Make phone discoverable (5 min)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
+
+            // Discovered & Paired devices
+            Text(
+                text = "NEARBY & PAIRED DEVICES",
+                style = MaterialTheme.typography.labelSmall,
+                color = CharcoalTheme.colors.textMuted,
+                modifier = Modifier.padding(bottom = 8.dp)
+            )
+
+            HorizontalDivider(thickness = 0.5.dp, color = CharcoalTheme.colors.divider)
+
+            if (transportStatus.discoveredPeers.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 22.dp)
+                ) {
+                    Text(
+                        text = "No Bluetooth devices listed yet. Tap \"Scan devices\" on one phone and \"Make phone discoverable\" on the other.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                transportStatus.discoveredPeers.forEachIndexed { index, peer ->
+                    PeerRow(
+                        peer = peer,
+                        isConnecting = transportStatus.state == PeerConnectionState.CONNECTING &&
+                            transportStatus.connectedPeer == null,
+                        onClick = {
+                            if (peer.state == PeerConnectionState.CONNECTED) {
+                                onOpenPeerChat(peer)
+                            } else {
+                                runWithPermissions { onConnectPeer(peer.id) }
+                            }
+                        }
+                    )
+                    if (index < transportStatus.discoveredPeers.lastIndex) {
+                        HorizontalDivider(thickness = 0.5.dp, color = CharcoalTheme.colors.divider)
+                    }
                 }
             }
 
             Spacer(modifier = Modifier.height(24.dp))
 
             Text(
-                text = "TRANSPORT LAYER",
+                text = "TRANSPORT DETAILS",
                 style = MaterialTheme.typography.labelSmall,
                 color = CharcoalTheme.colors.textMuted,
                 modifier = Modifier.padding(bottom = 8.dp)
@@ -147,56 +395,71 @@ fun ConnectionStatusScreen(
             HorizontalDivider(thickness = 0.5.dp, color = CharcoalTheme.colors.divider)
 
             StatusDetailRow(
-                icon = Icons.Outlined.WifiOff,
-                title = "Wi-Fi Direct",
-                value = if (networkInfo.wifiDirectEnabled) "Active" else "Not initialized",
-                subtitle = "Planned primary channel for high-throughput local campus hops."
-            )
-            HorizontalDivider(thickness = 0.5.dp, color = CharcoalTheme.colors.divider)
-
-            StatusDetailRow(
-                icon = Icons.Outlined.BluetoothDisabled,
-                title = "Bluetooth LE discovery",
-                value = if (networkInfo.bluetoothEnabled) "Active" else "Not initialized",
-                subtitle = "Planned low-power beacon discovery for nearby devices."
+                icon = when {
+                    !transportStatus.bluetoothEnabled -> Icons.Outlined.BluetoothDisabled
+                    transportStatus.connectedPeer != null -> Icons.Outlined.BluetoothConnected
+                    transportStatus.isDiscovering -> Icons.AutoMirrored.Outlined.BluetoothSearching
+                    else -> Icons.Outlined.Bluetooth
+                },
+                title = "Direct transport",
+                value = "Bluetooth RFCOMM",
+                subtitle = "Native Android 1-to-1 link. Works without internet, SIM, router, or Google Play Services."
             )
             HorizontalDivider(thickness = 0.5.dp, color = CharcoalTheme.colors.divider)
 
             StatusDetailRow(
                 icon = Icons.Outlined.Memory,
-                title = "Local node identifier",
-                value = networkInfo.localNodeId,
-                subtitle = "Assigned locally. No central directory or phone number is used."
+                title = "This device",
+                value = transportStatus.localDeviceName,
+                subtitle = "Messages show Pending until acknowledged by the receiving phone, or Failed if disconnected."
             )
-            HorizontalDivider(thickness = 0.5.dp, color = CharcoalTheme.colors.divider)
-
-            StatusDetailRow(
-                icon = Icons.Outlined.Lock,
-                title = "Message security",
-                value = "Planned",
-                subtitle = networkInfo.encryptionSpec
-            )
-
-            Spacer(modifier = Modifier.height(20.dp))
-
-            // Architecture separation note
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                    .border(0.75.dp, CharcoalTheme.colors.divider, RoundedCornerShape(12.dp))
-                    .padding(Spacing.lg)
-            ) {
-                Text(
-                    text = "This screen is driven by NetworkStatusRepository — decoupled from UI and messaging screens so the real peer-to-peer transport can plug in later without redesigning the app.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
 
             Spacer(modifier = Modifier.height(24.dp))
         }
+    }
+}
+
+@Composable
+private fun PeerRow(
+    peer: DiscoveredPeer,
+    isConnecting: Boolean,
+    onClick: () -> Unit
+) {
+    val isConnected = peer.state == PeerConnectionState.CONNECTED
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = !isConnecting, onClick = onClick)
+            .padding(vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = if (isConnected) Icons.Outlined.BluetoothConnected else Icons.Outlined.Bluetooth,
+            contentDescription = null,
+            tint = if (isConnected) CharcoalTheme.colors.accent else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(modifier = Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = peer.name,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onBackground,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "${peer.address}${if (peer.isBonded) " · Paired" else ""}",
+                style = MaterialTheme.typography.bodySmall,
+                color = CharcoalTheme.colors.textMuted
+            )
+        }
+        Spacer(modifier = Modifier.width(10.dp))
+        Text(
+            text = if (isConnected) "Chat" else "Connect",
+            style = MaterialTheme.typography.labelLarge,
+            color = if (isConnected) CharcoalTheme.colors.accent else MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

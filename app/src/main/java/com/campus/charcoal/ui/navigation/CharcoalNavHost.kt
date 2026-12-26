@@ -231,12 +231,29 @@ fun CharcoalNavHost(
 
         composable(Routes.CONNECTION_STATUS) {
             val viewModel: ConnectionStatusViewModel = viewModel(
-                factory = ConnectionStatusViewModel.factory(container.networkStatusRepository)
+                factory = ConnectionStatusViewModel.factory(
+                    networkStatusRepository = container.networkStatusRepository,
+                    transport = container.offlineTransport,
+                    messengerRepository = container.hybridMessengerRepository
+                )
             )
             val networkInfo by viewModel.networkInfo.collectAsStateWithLifecycle()
+            val transportStatus by viewModel.transportStatus.collectAsStateWithLifecycle()
 
             ConnectionStatusScreen(
                 networkInfo = networkInfo,
+                transportStatus = transportStatus,
+                onRefresh = viewModel::refreshEnvironment,
+                onStartDiscovery = viewModel::startDiscovery,
+                onStopDiscovery = viewModel::stopDiscovery,
+                onStartListening = viewModel::startListening,
+                onStopListening = viewModel::stopListening,
+                onConnectPeer = viewModel::connect,
+                onDisconnect = viewModel::disconnect,
+                onOpenPeerChat = { peer ->
+                    val convId = viewModel.openConversationIdFor(peer)
+                    navController.navigate(Routes.chat(convId))
+                },
                 onBack = { navController.popBackStack() }
             )
         }

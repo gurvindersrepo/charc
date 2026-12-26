@@ -1,29 +1,56 @@
 package com.campus.charcoal.data.repository
 
+import com.campus.charcoal.data.transport.OfflineTransport
+import com.campus.charcoal.data.transport.PeerConnectionState
+import com.campus.charcoal.data.transport.TransportStatus
 import com.campus.charcoal.model.ConnectionState
 import com.campus.charcoal.model.NetworkInfo
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 /**
- * Isolated boundary for future offline transport status (e.g. Wi-Fi Direct / BLE mesh).
- * Currently surfaces honest local-only UI preview information with no fake radio activity.
+ * Isolated boundary exposing live offline transport status to the UI.
  */
-class NetworkStatusRepository {
-    private val _networkInfo = MutableStateFlow(
-        NetworkInfo(
-            isDemoMode = true,
-            meshStatus = ConnectionState.OFFLINE,
-            radioStateLabel = "Not connected · UI preview",
-            nearbyPeersCount = 0,
-            activeHopsCount = 0,
-            bluetoothEnabled = false,
-            wifiDirectEnabled = false,
-            transportSummary = "Demo mode uses local in-memory conversations. No messages leave this device until the peer-to-peer engine is integrated.",
-            localNodeId = "CHR-LOCAL-01",
-            encryptionSpec = "Planned: end-to-end encrypted payloads"
-        )
-    )
+class NetworkStatusRepository(
+    transport: OfflineTransport? = null
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _networkInfo = MutableStateFlow(NetworkInfo())
     val networkInfo: StateFlow<NetworkInfo> = _networkInfo.asStateFlow()
+
+    init {
+        if (transport != null) {
+            scope.launch {
+                transport.observeConnectionState().collect { status ->
+                    _networkInfo.value = status.toNetworkInfo()
+                }
+            }
+        }
+    }
+
+    private fun TransportStatus.toNetworkInfo(): NetworkInfo {
+        val mapped = when (state) {
+            PeerConnectionState.CONNECTED -> ConnectionState.DIRECT
+            PeerConnectionState.SEARCHING, PeerConnectionState.CONNECTING -> ConnectionState.SEARCHING
+            PeerConnectionState.AVAILABLE, PeerConnectionState.DISCONNECTED, PeerConnectionState.ERROR -> ConnectionState.OFFLINE
+        }
+        return NetworkInfo(
+            isDemoMode = connectedPeer == null,
+            meshStatus = mapped,
+            radioStateLabel = state.label,
+            nearbyPeersCount = discoveredPeers.size,
+            activeHopsCount = if (connectedPeer != null) 1 else 0,
+            bluetoothEnabled = bluetoothEnabled,
+            wifiDirectEnabled = false,
+            transportSummary = statusMessage ?: "Bluetooth Classic RFCOMM direct 1-to-1 transport.",
+            localNodeId = localDeviceName,
+            encryptionSpec = "Plain UTF-8 over insecure RFCOMM (Stage 2 prototype)"
+        )
+    }
 }

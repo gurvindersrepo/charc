@@ -12,6 +12,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -89,18 +90,21 @@ fun MessageStatusIcon(
         MessageStatus.SENT -> Icons.Rounded.Done
         MessageStatus.DELIVERED -> Icons.Rounded.DoneAll
         MessageStatus.READ -> Icons.Rounded.DoneAll
+        MessageStatus.FAILED -> Icons.Rounded.ErrorOutline
     }
     val tint = when (status) {
         MessageStatus.READ -> CharcoalTheme.colors.accent
         MessageStatus.DELIVERED -> MaterialTheme.colorScheme.onSurfaceVariant
         MessageStatus.SENT -> CharcoalTheme.colors.textMuted
         MessageStatus.SENDING -> CharcoalTheme.colors.textMuted
+        MessageStatus.FAILED -> MaterialTheme.colorScheme.error
     }
     val description = when (status) {
-        MessageStatus.SENDING -> "Sending"
-        MessageStatus.SENT -> "Sent"
+        MessageStatus.SENDING -> "Pending"
+        MessageStatus.SENT -> "Sent to peer"
         MessageStatus.DELIVERED -> "Delivered"
         MessageStatus.READ -> "Read"
+        MessageStatus.FAILED -> "Delivery failed"
     }
     Icon(
         imageVector = icon,

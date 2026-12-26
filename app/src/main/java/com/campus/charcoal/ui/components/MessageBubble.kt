@@ -81,9 +81,16 @@ fun MessageBubble(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = message.timeLabel,
+                        text = when (message.status) {
+                            com.campus.charcoal.model.MessageStatus.FAILED -> "${message.timeLabel} · Failed"
+                            else -> message.timeLabel
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = extended.textMuted
+                        color = if (message.status == com.campus.charcoal.model.MessageStatus.FAILED) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            extended.textMuted
+                        }
                     )
                     if (isMine) {
                         Spacer(modifier = Modifier.width(4.dp))

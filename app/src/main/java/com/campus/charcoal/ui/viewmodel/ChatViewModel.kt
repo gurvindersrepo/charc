@@ -3,6 +3,7 @@ package com.campus.charcoal.ui.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.campus.charcoal.data.repository.HybridMessengerRepository
 import com.campus.charcoal.data.repository.MessengerRepository
 import com.campus.charcoal.model.Conversation
 import com.campus.charcoal.model.Message
@@ -46,7 +47,13 @@ class ChatViewModel(
     )
 
     init {
+        (messengerRepository as? HybridMessengerRepository)?.setActiveConversation(conversationId)
         messengerRepository.markConversationRead(conversationId)
+    }
+
+    override fun onCleared() {
+        (messengerRepository as? HybridMessengerRepository)?.setActiveConversation(null)
+        super.onCleared()
     }
 
     fun onComposerTextChange(value: String) {

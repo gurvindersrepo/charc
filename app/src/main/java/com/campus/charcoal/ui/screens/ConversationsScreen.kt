@@ -172,7 +172,12 @@ fun ConversationsScreen(
 
                 ConnectionBadge(
                     state = uiState.networkInfo.meshStatus,
-                    customLabel = "Demo",
+                    customLabel = when (uiState.networkInfo.radioStateLabel) {
+                        "Connected" -> "Live"
+                        "Searching" -> "Scanning"
+                        "Connecting" -> "Linking"
+                        else -> "Offline"
+                    },
                     modifier = Modifier.clickable(onClick = onNetworkStatusClick)
                 )
             }
