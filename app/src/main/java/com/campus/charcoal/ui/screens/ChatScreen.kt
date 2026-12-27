@@ -208,9 +208,25 @@ fun ChatScreen(
         }
     }
 
+    // Smooth scroll behavior: only auto-scroll on initial load, when user is already near bottom,
+    // or when the newest message is sent by me. Never yank users away while reading older messages.
+    var hasPerformedInitialScroll by remember(uiState.conversation?.id) { mutableStateOf(false) }
     LaunchedEffect(uiState.messages.size) {
-        if (uiState.messages.isNotEmpty()) {
-            listState.animateScrollToItem(uiState.messages.lastIndex)
+        val count = uiState.messages.size
+        if (count == 0) return@LaunchedEffect
+        val lastIdx = count - 1
+        val latestIsMine = uiState.messages.lastOrNull()?.isFromMe == true
+        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+        val isNearBottom = lastVisible >= (lastIdx - 3).coerceAtLeast(0)
+
+        when {
+            !hasPerformedInitialScroll -> {
+                listState.scrollToItem(lastIdx)
+                hasPerformedInitialScroll = true
+            }
+            latestIsMine || isNearBottom -> {
+                listState.animateScrollToItem(lastIdx)
+            }
         }
     }
 

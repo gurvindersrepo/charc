@@ -33,6 +33,7 @@ import com.campus.charcoal.data.mesh.MeshDeliveryState
 import com.campus.charcoal.data.mesh.MeshJson
 import com.campus.charcoal.data.mesh.MeshPayloadType
 import com.campus.charcoal.data.mesh.MeshRelayEngine
+import com.campus.charcoal.data.notifications.MessageNotificationManager
 import com.campus.charcoal.data.storage.ImageStorageHelper
 import com.campus.charcoal.data.transport.DiscoveredPeer
 import com.campus.charcoal.data.transport.IncomingPersistResult
@@ -123,8 +124,34 @@ class HybridMessengerRepository(
     @Volatile
     private var meshRelayEngine: MeshRelayEngine? = null
 
+    @Volatile
+    private var notificationManager: MessageNotificationManager? = null
+
+    @Volatile
+    private var mediaSenderOverride: (suspend (
+        peerNodeIdOrAddress: String,
+        image: TransportImageMessage,
+        onProgress: (TransferProgress) -> Unit,
+        onLocalSent: suspend (String) -> Unit
+    ) -> SendResult)? = null
+
     fun attachMeshRelayEngine(engine: MeshRelayEngine) {
         meshRelayEngine = engine
+    }
+
+    fun attachNotificationManager(manager: MessageNotificationManager) {
+        notificationManager = manager
+    }
+
+    fun attachMediaSender(
+        sender: suspend (
+            peerNodeIdOrAddress: String,
+            image: TransportImageMessage,
+            onProgress: (TransferProgress) -> Unit,
+            onLocalSent: suspend (String) -> Unit
+        ) -> SendResult
+    ) {
+        mediaSenderOverride = sender
     }
 
     suspend fun getOrCreateRelayedConversationId(
@@ -477,6 +504,16 @@ class HybridMessengerRepository(
             status = MessageStatus.DELIVERED.name,
             incrementUnread = !isOpen
         )
+        val groupName = dao.getGroup(msg.groupId)?.name
+        notificationManager?.notifyIncomingMessage(
+            conversationId = convId,
+            messageId = msg.messageId,
+            senderName = msg.senderName,
+            previewText = msg.text,
+            groupName = groupName,
+            isFromMe = false,
+            isActiveConversation = isOpen
+        )
         return IncomingPersistResult.PERSISTED
     }
 
@@ -728,6 +765,7 @@ class HybridMessengerRepository(
         activeConversationId = conversationId
         if (conversationId != null) {
             markConversationRead(conversationId)
+            notificationManager?.clearConversation(conversationId)
         }
     }
 
@@ -887,6 +925,15 @@ class HybridMessengerRepository(
                 status = MessageStatus.DELIVERED.name,
                 incrementUnread = !isOpen
             )
+            notificationManager?.notifyIncomingMessage(
+                conversationId = conversationId,
+                messageId = incoming.id,
+                senderName = incoming.senderName.ifBlank { "Charcoal peer" },
+                previewText = incoming.text,
+                groupName = null,
+                isFromMe = false,
+                isActiveConversation = isOpen
+            )
             IncomingPersistResult.PERSISTED
         } catch (t: Throwable) {
             IncomingPersistResult.FAILED
@@ -995,6 +1042,16 @@ class HybridMessengerRepository(
                 isFromMe = false,
                 status = MessageStatus.DELIVERED.name,
                 incrementUnread = !isOpen
+            )
+            val groupName = if (isGroupMedia) groupDao?.getGroup(incoming.groupId!!)?.name else null
+            notificationManager?.notifyIncomingMessage(
+                conversationId = conversationId,
+                messageId = incoming.id,
+                senderName = incoming.senderName.ifBlank { "Charcoal peer" },
+                previewText = displayText,
+                groupName = groupName,
+                isFromMe = false,
+                isActiveConversation = isOpen
             )
             IncomingPersistResult.PERSISTED
         } catch (t: Throwable) {
@@ -1814,20 +1871,38 @@ class HybridMessengerRepository(
                 return
             }
             var deliveredCount = 0
+            val sender = mediaSenderOverride
             for (recipientId in recipients) {
-                val res = transport.sendMediaToPeer(
-                    peerNodeIdOrAddress = recipientId,
-                    image = imageMsg,
-                    onLocalSent = { id ->
-                        updateMessageAndPreviewStatus(
-                            conversationId = conversationId,
-                            messageId = id,
-                            expectedTimestamp = entity.timestampMillis,
-                            status = MessageStatus.SENT,
-                            errorReason = null
-                        )
-                    }
-                )
+                val res = if (sender != null) {
+                    sender(
+                        recipientId,
+                        imageMsg,
+                        {},
+                        { id ->
+                            updateMessageAndPreviewStatus(
+                                conversationId = conversationId,
+                                messageId = id,
+                                expectedTimestamp = entity.timestampMillis,
+                                status = MessageStatus.SENT,
+                                errorReason = null
+                            )
+                        }
+                    )
+                } else {
+                    transport.sendMediaToPeer(
+                        peerNodeIdOrAddress = recipientId,
+                        image = imageMsg,
+                        onLocalSent = { id ->
+                            updateMessageAndPreviewStatus(
+                                conversationId = conversationId,
+                                messageId = id,
+                                expectedTimestamp = entity.timestampMillis,
+                                status = MessageStatus.SENT,
+                                errorReason = null
+                            )
+                        }
+                    )
+                }
                 if (res is SendResult.Delivered) {
                     deliveredCount += 1
                     dao?.updateDeliveryStatus(
@@ -1859,18 +1934,39 @@ class HybridMessengerRepository(
             return
         }
 
-        val result = transport.sendImage(
-            image = imageMsg,
-            onLocalSent = { id ->
-                updateMessageAndPreviewStatus(
-                    conversationId = conversationId,
-                    messageId = id,
-                    expectedTimestamp = entity.timestampMillis,
-                    status = MessageStatus.SENT,
-                    errorReason = null
-                )
-            }
-        )
+        val targetHandle = conversationDao.getById(conversationId)
+            ?.let { contactDao.getById(it.contactId)?.handle }
+            .orEmpty()
+        val sender = mediaSenderOverride
+        val result = if (sender != null && targetHandle.isNotBlank()) {
+            sender(
+                targetHandle,
+                imageMsg,
+                {},
+                { id ->
+                    updateMessageAndPreviewStatus(
+                        conversationId = conversationId,
+                        messageId = id,
+                        expectedTimestamp = entity.timestampMillis,
+                        status = MessageStatus.SENT,
+                        errorReason = null
+                    )
+                }
+            )
+        } else {
+            transport.sendImage(
+                image = imageMsg,
+                onLocalSent = { id ->
+                    updateMessageAndPreviewStatus(
+                        conversationId = conversationId,
+                        messageId = id,
+                        expectedTimestamp = entity.timestampMillis,
+                        status = MessageStatus.SENT,
+                        errorReason = null
+                    )
+                }
+            )
+        }
 
         applySendResult(conversationId, entity.id, entity.timestampMillis, result)
     }

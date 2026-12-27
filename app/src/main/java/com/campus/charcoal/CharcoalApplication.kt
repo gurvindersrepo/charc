@@ -9,6 +9,7 @@ import com.campus.charcoal.data.mesh.MeshPayloadType
 import com.campus.charcoal.data.mesh.MeshRelayEngine
 import com.campus.charcoal.data.mesh.PeerTopologyTracker
 import com.campus.charcoal.data.mesh.RoomMeshRelayStore
+import com.campus.charcoal.data.notifications.MessageNotificationManager
 import com.campus.charcoal.data.repository.DemoMessengerRepository
 import com.campus.charcoal.data.repository.HybridMessengerRepository
 import com.campus.charcoal.data.repository.MessengerRepository
@@ -35,6 +36,7 @@ class AppContainer(application: Application) {
     val preferencesRepository: PreferencesRepository = PreferencesRepository(application)
     val offlineTransport: BluetoothRfcommTransport = BluetoothRfcommTransport(application, imageStorage)
     val wifiDirectTransport: WifiDirectTransport = WifiDirectTransport(application, imageStorage)
+    val notificationManager: MessageNotificationManager = MessageNotificationManager(application)
     val networkStatusRepository: NetworkStatusRepository = NetworkStatusRepository(offlineTransport)
     private val demoMessengerRepository: DemoMessengerRepository = DemoMessengerRepository()
     val hybridMessengerRepository: HybridMessengerRepository = HybridMessengerRepository(
@@ -119,6 +121,19 @@ class AppContainer(application: Application) {
 
     init {
         hybridMessengerRepository.attachMeshRelayEngine(meshRelayEngine)
+        hybridMessengerRepository.attachNotificationManager(notificationManager)
+        hybridMessengerRepository.attachMediaSender { peerIdOrAddr, media, onProgress, onLocalSent ->
+            if (wifiDirectTransport.isConnectedToNode(peerIdOrAddr)) {
+                wifiDirectTransport.sendMediaToPeer(peerIdOrAddr, media, onProgress, onLocalSent)
+            } else {
+                val mappedNode = offlineTransport.getVerifiedAddressForNode(peerIdOrAddr)
+                if (mappedNode != null) {
+                    offlineTransport.sendMediaToPeer(peerIdOrAddr, media, onProgress, onLocalSent)
+                } else {
+                    offlineTransport.sendImage(media, onProgress, onLocalSent)
+                }
+            }
+        }
         offlineTransport.setLocalNodeIdProvider { preferencesRepository.localNodeId.value }
         offlineTransport.setRelayEnabledProvider { preferencesRepository.settings.value.relayMessagesEnabled }
         offlineTransport.setIncomingMeshEnvelopeHandler { envelope, fromPeerNodeId ->

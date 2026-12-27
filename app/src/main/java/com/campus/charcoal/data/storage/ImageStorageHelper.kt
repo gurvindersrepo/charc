@@ -168,12 +168,21 @@ class ImageStorageHelper(context: Context) {
         return File(tempDir, "$transferId.part")
     }
 
-    fun finalFileFor(transferId: String): File {
+    fun finalFileFor(transferId: String, mimeType: String = "image/jpeg"): File {
         imagesDir.mkdirs()
-        return File(imagesDir, "$transferId.jpg")
+        val ext = if (mimeType.startsWith("audio/", ignoreCase = true) || transferId.startsWith("aud-")) {
+            "m4a"
+        } else {
+            "jpg"
+        }
+        return File(imagesDir, "$transferId.$ext")
     }
 
-    fun verifyAndCommitTempFile(transferId: String, expectedSha256: String): PreparedImage? {
+    fun verifyAndCommitTempFile(
+        transferId: String,
+        expectedSha256: String,
+        mimeType: String = "image/jpeg"
+    ): PreparedImage? {
         val partFile = tempFileFor(transferId)
         if (!partFile.exists() || partFile.length() <= 0L) {
             partFile.delete()
@@ -186,7 +195,12 @@ class ImageStorageHelper(context: Context) {
             return null
         }
 
-        val finalFile = finalFileFor(transferId)
+        val finalMime = if (mimeType.startsWith("audio/", ignoreCase = true) || transferId.startsWith("aud-")) {
+            mimeType.ifBlank { "audio/mp4" }
+        } else {
+            mimeType.ifBlank { "image/jpeg" }
+        }
+        val finalFile = finalFileFor(transferId, finalMime)
         if (finalFile.exists()) {
             partFile.delete()
         } else if (!partFile.renameTo(finalFile)) {
@@ -197,7 +211,7 @@ class ImageStorageHelper(context: Context) {
         return PreparedImage(
             localPath = finalFile.absolutePath,
             fileName = finalFile.name,
-            mimeType = "image/jpeg",
+            mimeType = finalMime,
             sizeBytes = finalFile.length(),
             sha256 = actualSha256
         )

@@ -1037,8 +1037,11 @@ class BluetoothRfcommTransport(
                     return
                 }
 
-                val verified = imageStorage.verifyAndCommitTempFile(id, transfer.expectedSha256)
-                    ?: return
+                val verified = imageStorage.verifyAndCommitTempFile(
+                    transferId = id,
+                    expectedSha256 = transfer.expectedSha256,
+                    mimeType = transfer.mimeType
+                ) ?: return
 
                 val imageMsg = TransportImageMessage(
                     id = transfer.id,

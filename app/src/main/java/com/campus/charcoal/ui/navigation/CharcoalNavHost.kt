@@ -6,6 +6,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -43,12 +44,23 @@ import com.campus.charcoal.ui.viewmodel.SearchViewModel
 @Composable
 fun CharcoalNavHost(
     container: AppContainer,
-    appViewModel: AppViewModel
+    appViewModel: AppViewModel,
+    deepLinkConversationId: String? = null,
+    onConsumeDeepLink: () -> Unit = {}
 ) {
     val navController = rememberNavController()
     val hasCompletedOnboarding by appViewModel.hasCompletedOnboarding.collectAsStateWithLifecycle()
     val userProfile by appViewModel.userProfile.collectAsStateWithLifecycle()
     val settings by appViewModel.settings.collectAsStateWithLifecycle()
+
+    LaunchedEffect(deepLinkConversationId) {
+        if (!deepLinkConversationId.isNullOrBlank()) {
+            navController.navigate(Routes.chat(deepLinkConversationId)) {
+                launchSingleTop = true
+            }
+            onConsumeDeepLink()
+        }
+    }
 
     NavHost(
         navController = navController,
