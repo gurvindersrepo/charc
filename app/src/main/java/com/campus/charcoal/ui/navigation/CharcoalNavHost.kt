@@ -358,6 +358,7 @@ fun CharcoalNavHost(
                 )
             )
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+            val wifiDirectStatus by container.wifiDirectTransport.status.collectAsStateWithLifecycle()
 
             NearbyScreen(
                 uiState = uiState,
@@ -373,6 +374,11 @@ fun CharcoalNavHost(
                         navController.navigate(Routes.chat(convId))
                     }
                 },
+                wifiDirectStatus = wifiDirectStatus,
+                onStartWifiDiscovery = container.wifiDirectTransport::startDiscovery,
+                onStopWifiDiscovery = container.wifiDirectTransport::stopDiscovery,
+                onConnectWifiPeer = container.wifiDirectTransport::connect,
+                onDisconnectWifi = container.wifiDirectTransport::disconnect,
                 onBack = { navController.popBackStack() }
             )
         }

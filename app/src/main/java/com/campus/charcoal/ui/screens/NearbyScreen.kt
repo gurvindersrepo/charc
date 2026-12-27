@@ -53,6 +53,8 @@ import androidx.compose.ui.unit.dp
 import com.campus.charcoal.data.transport.BluetoothPermissions
 import com.campus.charcoal.data.transport.DiscoveredPeer
 import com.campus.charcoal.data.transport.PeerConnectionState
+import com.campus.charcoal.data.transport.wifi.WifiDirectPermissions
+import com.campus.charcoal.data.transport.wifi.WifiDirectStatus
 import com.campus.charcoal.model.ConnectionState
 import com.campus.charcoal.ui.components.ConnectionBadge
 import com.campus.charcoal.ui.components.ContactAvatar
@@ -74,12 +76,25 @@ fun NearbyScreen(
     onCancelConnection: () -> Unit,
     onDisconnect: () -> Unit,
     onOpenPeerChat: (DiscoveredPeer) -> Unit,
+    wifiDirectStatus: WifiDirectStatus = WifiDirectStatus(),
+    onStartWifiDiscovery: () -> Unit = {},
+    onStopWifiDiscovery: () -> Unit = {},
+    onConnectWifiPeer: (String) -> Unit = {},
+    onDisconnectWifi: () -> Unit = {},
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     val status = uiState.transportStatus
     var permissionDenied by remember { mutableStateOf(false) }
     var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    val wifiPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        if (results.values.all { it }) {
+            onStartWifiDiscovery()
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -384,6 +399,120 @@ fun NearbyScreen(
                                 thickness = 0.5.dp,
                                 color = CharcoalTheme.colors.divider
                             )
+                        }
+                    }
+                }
+
+                // Stage 8: Wi-Fi Direct (P2P) second offline transport section
+                item(key = "header-wifi-direct") {
+                    NearbySectionHeader("WI-FI DIRECT (P2P)")
+                }
+                item(key = "wifi-direct-card") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = Spacing.ScreenHorizontal, vertical = 6.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surface)
+                            .border(0.75.dp, CharcoalTheme.colors.divider, RoundedCornerShape(12.dp))
+                            .padding(14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${wifiDirectStatus.activeTransportLabel} · ${wifiDirectStatus.role.label}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onBackground
+                            )
+                            Text(
+                                text = wifiDirectStatus.state.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (wifiDirectStatus.state == PeerConnectionState.CONNECTED) {
+                                    CharcoalTheme.colors.accent
+                                } else {
+                                    CharcoalTheme.colors.textMuted
+                                }
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = wifiDirectStatus.statusMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    if (wifiDirectStatus.isDiscovering) {
+                                        onStopWifiDiscovery()
+                                    } else if (WifiDirectPermissions.hasAllPermissions(context)) {
+                                        onStartWifiDiscovery()
+                                    } else {
+                                        wifiPermissionLauncher.launch(WifiDirectPermissions.requiredPermissions())
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = CharcoalTheme.colors.accent,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary
+                                )
+                            ) {
+                                Text(
+                                    text = if (wifiDirectStatus.isDiscovering) "Stop Wi-Fi scan" else "Scan Wi-Fi Direct",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+                            if (wifiDirectStatus.state == PeerConnectionState.CONNECTED ||
+                                wifiDirectStatus.state == PeerConnectionState.CONNECTING
+                            ) {
+                                OutlinedButton(
+                                    onClick = onDisconnectWifi,
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("Drop", style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+                        }
+                        if (wifiDirectStatus.peers.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            HorizontalDivider(thickness = 0.5.dp, color = CharcoalTheme.colors.divider)
+                            wifiDirectStatus.peers.forEach { wPeer ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onConnectWifiPeer(wPeer.deviceAddress) }
+                                        .padding(vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = wPeer.deviceName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onBackground,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${wPeer.deviceAddress} · ${wPeer.status.label}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = CharcoalTheme.colors.textMuted
+                                        )
+                                    }
+                                    Text(
+                                        text = if (wPeer.status == PeerConnectionState.CONNECTED) "Connected" else "Connect",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = CharcoalTheme.colors.accent
+                                    )
+                                }
+                            }
                         }
                     }
                 }

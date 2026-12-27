@@ -19,6 +19,8 @@ import com.campus.charcoal.data.transport.BluetoothRfcommTransport
 import com.campus.charcoal.data.transport.IncomingPersistResult
 import com.campus.charcoal.data.transport.TransportMessage
 import com.campus.charcoal.data.transport.TransportReaction
+import com.campus.charcoal.data.transport.wifi.CompositeMeshSink
+import com.campus.charcoal.data.transport.wifi.WifiDirectTransport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,6 +34,7 @@ class AppContainer(application: Application) {
     val imageStorage: ImageStorageHelper = ImageStorageHelper(application)
     val preferencesRepository: PreferencesRepository = PreferencesRepository(application)
     val offlineTransport: BluetoothRfcommTransport = BluetoothRfcommTransport(application, imageStorage)
+    val wifiDirectTransport: WifiDirectTransport = WifiDirectTransport(application, imageStorage)
     val networkStatusRepository: NetworkStatusRepository = NetworkStatusRepository(offlineTransport)
     private val demoMessengerRepository: DemoMessengerRepository = DemoMessengerRepository()
     val hybridMessengerRepository: HybridMessengerRepository = HybridMessengerRepository(
@@ -51,12 +54,11 @@ class AppContainer(application: Application) {
         localNodeId = preferencesRepository.localNodeId.value,
         topology = peerTopologyTracker,
         store = meshRelayStore,
-        sink = object : MeshForwardingSink {
-            override suspend fun sendEnvelopeToPeer(
-                peerNodeId: String,
-                envelope: com.campus.charcoal.data.mesh.MeshEnvelope
-            ): Boolean = offlineTransport.sendEnvelopeToPeer(peerNodeId, envelope)
-        },
+        sink = CompositeMeshSink(
+            isWifiConnected = { peerNodeId -> wifiDirectTransport.isConnectedToNode(peerNodeId) },
+            sendOverWifi = { peerNodeId, envelope -> wifiDirectTransport.sendEnvelopeToPeer(peerNodeId, envelope) },
+            sendOverBluetooth = { peerNodeId, envelope -> offlineTransport.sendEnvelopeToPeer(peerNodeId, envelope) }
+        ),
         isRelayEnabled = { preferencesRepository.settings.value.relayMessagesEnabled },
         localDisplayName = {
             preferencesRepository.userProfile.value.displayName.ifBlank { "Charcoal peer" }
@@ -131,6 +133,37 @@ class AppContainer(application: Application) {
             )
             meshRelayEngine.onPeerConnected(nodeId)
             meshRelayEngine.broadcastTopologyAnnouncement()
+        }
+
+        // Wire Wi-Fi Direct (Stage 8) into the exact same identity, handler, and mesh relay pipeline
+        wifiDirectTransport.setLocalNodeIdProvider { preferencesRepository.localNodeId.value }
+        wifiDirectTransport.setLocalDisplayNameProvider {
+            preferencesRepository.userProfile.value.displayName.ifBlank { "Charcoal peer" }
+        }
+        wifiDirectTransport.setRelayEnabledProvider { preferencesRepository.settings.value.relayMessagesEnabled }
+        wifiDirectTransport.setIncomingMeshEnvelopeHandler { envelope, fromPeerNodeId ->
+            meshRelayEngine.handleIncomingEnvelope(envelope, fromPeerNodeId)
+        }
+        wifiDirectTransport.setIncomingMessageHandler { msg ->
+            hybridMessengerRepository.persistIncomingAndConfirm(msg)
+        }
+        wifiDirectTransport.setIncomingImageHandler { img ->
+            hybridMessengerRepository.persistIncomingImageAndConfirm(img)
+        }
+        wifiDirectTransport.setOnPeerVerifiedHandler { nodeId, address, displayName, relayCapable ->
+            peerTopologyTracker.onDirectPeerConnected(
+                nodeId = nodeId,
+                displayName = displayName,
+                address = address,
+                relayCapable = relayCapable
+            )
+            meshRelayEngine.onPeerConnected(nodeId)
+            meshRelayEngine.broadcastTopologyAnnouncement()
+        }
+        wifiDirectTransport.setOnPeerDisconnectedHandler { nodeId ->
+            if (offlineTransport.getVerifiedAddressForNode(nodeId) == null) {
+                peerTopologyTracker.onDirectPeerDisconnected(nodeId)
+            }
         }
 
         appScope.launch {
