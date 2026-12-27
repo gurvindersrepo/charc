@@ -116,7 +116,8 @@ fun ChatScreen(
     onDisconnectPeer: () -> Unit = {},
     onToggleEmojiBar: () -> Unit,
     onNetworkStatusClick: () -> Unit,
-    onOpenGroupDetails: (String) -> Unit = {}
+    onOpenGroupDetails: (String) -> Unit = {},
+    isConnectedViaWifiDirect: Boolean = false
 ) {
     val context = LocalContext.current
     val listState = rememberLazyListState()
@@ -313,6 +314,8 @@ fun ChatScreen(
                                 Text(
                                     text = if (uiState.conversation.isGroup) {
                                         "${uiState.conversation.memberCount} members · Tap for group details"
+                                    } else if (isConnectedViaWifiDirect) {
+                                        "Connected via Wi-Fi Direct"
                                     } else if (uiState.isLiveConversation) {
                                         val isThisPeerConnected = uiState.transportStatus.connectedPeer?.address == contact.handle &&
                                             uiState.transportStatus.state == PeerConnectionState.CONNECTED

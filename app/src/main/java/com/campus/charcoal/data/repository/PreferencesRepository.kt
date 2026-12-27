@@ -29,6 +29,59 @@ class PreferencesRepository(context: Context? = null) {
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
+    // Persistent mapping between stable nodeId and Bluetooth MAC address so
+    // switching between Bluetooth and Wi-Fi Direct never creates duplicate chats after disconnect.
+    private val nodeToBtLock = Any()
+    private val nodeToBtMap = mutableMapOf<String, String>()
+    private val btToNodeMap = mutableMapOf<String, String>()
+
+    init {
+        loadPeerMappings()
+    }
+
+    fun recordPeerMapping(nodeId: String, btAddress: String) {
+        if (!nodeId.startsWith("node-") || btAddress.isBlank() || btAddress.startsWith("wifi:") || btAddress.startsWith("node-")) {
+            return
+        }
+        val normAddr = btAddress.uppercase()
+        synchronized(nodeToBtLock) {
+            nodeToBtMap[nodeId] = normAddr
+            btToNodeMap[normAddr] = nodeId
+            prefs?.edit()
+                ?.putString("$KEY_NODE_TO_BT_PREFIX$nodeId", normAddr)
+                ?.putString("$KEY_BT_TO_NODE_PREFIX$normAddr", nodeId)
+                ?.apply()
+        }
+    }
+
+    fun getBtAddressForNode(nodeId: String): String? = synchronized(nodeToBtLock) {
+        nodeToBtMap[nodeId] ?: prefs?.getString("$KEY_NODE_TO_BT_PREFIX$nodeId", null)
+    }
+
+    fun getNodeIdForBtAddress(btAddress: String): String? = synchronized(nodeToBtLock) {
+        val normAddr = btAddress.uppercase()
+        btToNodeMap[normAddr] ?: prefs?.getString("$KEY_BT_TO_NODE_PREFIX$normAddr", null)
+    }
+
+    private fun loadPeerMappings() {
+        val all = prefs?.all ?: return
+        synchronized(nodeToBtLock) {
+            all.forEach { (key, value) ->
+                val str = value as? String ?: return@forEach
+                when {
+                    key.startsWith(KEY_NODE_TO_BT_PREFIX) -> {
+                        val nodeId = key.removePrefix(KEY_NODE_TO_BT_PREFIX)
+                        nodeToBtMap[nodeId] = str.uppercase()
+                    }
+                    key.startsWith(KEY_BT_TO_NODE_PREFIX) -> {
+                        val addr = key.removePrefix(KEY_BT_TO_NODE_PREFIX).uppercase()
+                        btToNodeMap[addr] = str
+                    }
+                }
+            }
+        }
+    }
+
     fun completeOnboarding() {
         _hasCompletedOnboarding.value = true
         prefs?.edit()?.putBoolean(KEY_ONBOARDING_DONE, true)?.apply()
@@ -99,6 +152,8 @@ class PreferencesRepository(context: Context? = null) {
         private const val PREFS_NAME = "charcoal_prefs"
         private const val KEY_ONBOARDING_DONE = "onboarding_done"
         private const val KEY_LOCAL_NODE_ID = "local_node_id"
+        private const val KEY_NODE_TO_BT_PREFIX = "map_node_bt_"
+        private const val KEY_BT_TO_NODE_PREFIX = "map_bt_node_"
         private const val KEY_DISPLAY_NAME = "profile_display_name"
         private const val KEY_HANDLE = "profile_handle"
         private const val KEY_DEPARTMENT = "profile_department"

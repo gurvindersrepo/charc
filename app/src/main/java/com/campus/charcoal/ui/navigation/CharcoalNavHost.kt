@@ -204,9 +204,18 @@ fun CharcoalNavHost(
                 )
             )
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+            val wifiDirectStatus by container.wifiDirectTransport.status.collectAsStateWithLifecycle()
+            val contactHandle = uiState.conversation?.contact?.handle.orEmpty()
+            val isWifiConnectedForChat = contactHandle.isNotBlank() &&
+                (wifiDirectStatus.connectedNodeId == contactHandle ||
+                    container.peerTopologyTracker.snapshot().connectedPeers.any {
+                        it.address.equals(contactHandle, ignoreCase = true) &&
+                            container.wifiDirectTransport.isConnectedToNode(it.nodeId)
+                    })
 
             ChatScreen(
                 uiState = uiState,
+                isConnectedViaWifiDirect = isWifiConnectedForChat,
                 onBack = { navController.popBackStack() },
                 onComposerTextChange = viewModel::onComposerTextChange,
                 onSend = viewModel::sendMessage,

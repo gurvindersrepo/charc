@@ -448,36 +448,81 @@ fun NearbyScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Button(
-                                onClick = {
-                                    if (wifiDirectStatus.isDiscovering) {
-                                        onStopWifiDiscovery()
-                                    } else if (WifiDirectPermissions.hasAllPermissions(context)) {
-                                        onStartWifiDiscovery()
-                                    } else {
-                                        wifiPermissionLauncher.launch(WifiDirectPermissions.requiredPermissions())
-                                    }
-                                },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = CharcoalTheme.colors.accent,
-                                    contentColor = MaterialTheme.colorScheme.onPrimary
-                                )
+                            if (wifiDirectStatus.state == PeerConnectionState.CONNECTED &&
+                                !wifiDirectStatus.connectedNodeId.isNullOrBlank()
                             ) {
-                                Text(
-                                    text = if (wifiDirectStatus.isDiscovering) "Stop Wi-Fi scan" else "Scan Wi-Fi Direct",
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                            }
-                            if (wifiDirectStatus.state == PeerConnectionState.CONNECTED ||
-                                wifiDirectStatus.state == PeerConnectionState.CONNECTING
-                            ) {
+                                val connectedPeer = wifiDirectStatus.connectedPeer
+                                Button(
+                                    onClick = {
+                                        val nodeId = wifiDirectStatus.connectedNodeId
+                                        onOpenPeerChat(
+                                            DiscoveredPeer(
+                                                id = nodeId,
+                                                name = connectedPeer?.deviceName ?: "Wi-Fi peer",
+                                                address = nodeId,
+                                                state = PeerConnectionState.CONNECTED
+                                            )
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = CharcoalTheme.colors.accent,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                ) {
+                                    Text("Open chat", style = MaterialTheme.typography.labelLarge)
+                                }
                                 OutlinedButton(
                                     onClick = onDisconnectWifi,
                                     shape = RoundedCornerShape(10.dp)
                                 ) {
                                     Text("Drop", style = MaterialTheme.typography.labelLarge)
+                                }
+                            } else {
+                                Button(
+                                    onClick = {
+                                        if (wifiDirectStatus.isDiscovering) {
+                                            onStopWifiDiscovery()
+                                        } else if (WifiDirectPermissions.hasAllPermissions(context)) {
+                                            onStartWifiDiscovery()
+                                        } else {
+                                            wifiPermissionLauncher.launch(WifiDirectPermissions.requiredPermissions())
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = CharcoalTheme.colors.accent,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                ) {
+                                    if (wifiDirectStatus.isDiscovering) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Stop scan", style = MaterialTheme.typography.labelLarge)
+                                    } else {
+                                        Text(
+                                            text = if (wifiDirectStatus.state == PeerConnectionState.ERROR) {
+                                                "Retry scan"
+                                            } else {
+                                                "Scan Wi-Fi Direct"
+                                            },
+                                            style = MaterialTheme.typography.labelLarge
+                                        )
+                                    }
+                                }
+                                if (wifiDirectStatus.state == PeerConnectionState.CONNECTING) {
+                                    OutlinedButton(
+                                        onClick = onDisconnectWifi,
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text("Cancel", style = MaterialTheme.typography.labelLarge)
+                                    }
                                 }
                             }
                         }

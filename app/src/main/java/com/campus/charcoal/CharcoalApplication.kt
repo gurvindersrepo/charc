@@ -122,6 +122,23 @@ class AppContainer(application: Application) {
     init {
         hybridMessengerRepository.attachMeshRelayEngine(meshRelayEngine)
         hybridMessengerRepository.attachNotificationManager(notificationManager)
+        hybridMessengerRepository.attachPeerRoutingHooks(
+            resolveNodeId = { handle ->
+                if (handle.startsWith("node-")) {
+                    handle
+                } else {
+                    peerTopologyTracker.snapshot().connectedPeers
+                        .firstOrNull { it.address.equals(handle, ignoreCase = true) }
+                        ?.nodeId
+                        ?: preferencesRepository.getNodeIdForBtAddress(handle)
+                }
+            },
+            isWifiConnected = { nodeId -> wifiDirectTransport.isConnectedToNode(nodeId) },
+            resolveBtAddress = { nodeId ->
+                offlineTransport.getVerifiedAddressForNode(nodeId)
+                    ?: preferencesRepository.getBtAddressForNode(nodeId)
+            }
+        )
         hybridMessengerRepository.attachMediaSender { peerIdOrAddr, media, onProgress, onLocalSent ->
             if (wifiDirectTransport.isConnectedToNode(peerIdOrAddr)) {
                 wifiDirectTransport.sendMediaToPeer(peerIdOrAddr, media, onProgress, onLocalSent)
@@ -140,6 +157,7 @@ class AppContainer(application: Application) {
             meshRelayEngine.handleIncomingEnvelope(envelope, fromPeerNodeId)
         }
         offlineTransport.setOnPeerVerifiedHandler { nodeId, address, displayName, relayCapable ->
+            preferencesRepository.recordPeerMapping(nodeId, address)
             peerTopologyTracker.onDirectPeerConnected(
                 nodeId = nodeId,
                 displayName = displayName,

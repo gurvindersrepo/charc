@@ -76,4 +76,18 @@ class Stage9FixesUnitTest {
 
         assertArrayEquals(original, reconstructed.toByteArray())
     }
+
+    @Test
+    fun peerMapping_persistsBidirectionalNodeIdAndMacAndIgnoresInvalidAddresses() {
+        val prefs = PreferencesRepository(context = null)
+        prefs.recordPeerMapping("node-abc123", "aa:bb:cc:dd:ee:ff")
+
+        assertEquals("AA:BB:CC:DD:EE:FF", prefs.getBtAddressForNode("node-abc123"))
+        assertEquals("node-abc123", prefs.getNodeIdForBtAddress("AA:BB:CC:DD:EE:FF"))
+        assertEquals("node-abc123", prefs.getNodeIdForBtAddress("aa:bb:cc:dd:ee:ff"))
+
+        // Synthetic wifi: or node- handles must never pollute the BT MAC mapping
+        prefs.recordPeerMapping("node-xyz", "wifi:node-xyz")
+        assertEquals(null, prefs.getBtAddressForNode("node-xyz"))
+    }
 }

@@ -135,6 +135,53 @@ class HybridMessengerRepository(
         onLocalSent: suspend (String) -> Unit
     ) -> SendResult)? = null
 
+    @Volatile
+    private var resolveNodeIdForPeer: (String) -> String? = { handle ->
+        if (handle.startsWith("node-")) handle else null
+    }
+
+    @Volatile
+    private var resolveBtAddressForNode: (String) -> String? = { null }
+
+    @Volatile
+    private var isWifiPeerConnected: (String) -> Boolean = { false }
+
+    fun attachPeerRoutingHooks(
+        resolveNodeId: (String) -> String?,
+        isWifiConnected: (String) -> Boolean,
+        resolveBtAddress: (String) -> String? = { null }
+    ) {
+        resolveNodeIdForPeer = resolveNodeId
+        isWifiPeerConnected = isWifiConnected
+        resolveBtAddressForNode = resolveBtAddress
+    }
+
+    /**
+     * Resolves a single canonical conversation key for a person across Bluetooth and Wi-Fi Direct
+     * so switching transports never creates duplicate chats for the same user.
+     */
+    internal suspend fun resolveCanonicalPeerKey(idOrAddress: String): String {
+        val nodeId = resolveNodeIdForPeer(idOrAddress)
+        val btAddress = if (idOrAddress.startsWith("node-")) {
+            resolveBtAddressForNode(idOrAddress)
+        } else {
+            idOrAddress
+        }
+
+        // 1. Prefer an existing conversation keyed by nodeId
+        if (!nodeId.isNullOrBlank()) {
+            val nodeConvId = liveConversationIdFor(nodeId)
+            if (conversationDao.getById(nodeConvId) != null) return nodeId
+        }
+        // 2. Otherwise reuse an existing conversation keyed by Bluetooth MAC address
+        if (!btAddress.isNullOrBlank()) {
+            val btConvId = liveConversationIdFor(btAddress)
+            if (conversationDao.getById(btConvId) != null) return btAddress
+        }
+        // 3. New peer: always key by stable nodeId when known
+        return nodeId ?: idOrAddress
+    }
+
     fun attachMeshRelayEngine(engine: MeshRelayEngine) {
         meshRelayEngine = engine
     }
@@ -775,9 +822,11 @@ class HybridMessengerRepository(
         } else {
             ConnectionState.OFFLINE
         }
+        val canonicalKey = resolveCanonicalPeerKey(peer.address)
+        val canonicalPeer = peer.copy(id = canonicalKey, address = canonicalKey)
         // Explicit user tap on "Open chat" clears any prior deletion tombstone
-        ensureLivePeerConversation(peer, connectionState, allowResurrect = true)
-        liveConversationIdFor(peer.address)
+        ensureLivePeerConversation(canonicalPeer, connectionState, allowResurrect = true)
+        liveConversationIdFor(canonicalKey)
     }
 
     internal fun liveConversationIdFor(address: String): String {
@@ -870,11 +919,12 @@ class HybridMessengerRepository(
         }
 
         return try {
-            val conversationId = liveConversationIdFor(incoming.senderId)
+            val canonicalSenderKey = resolveCanonicalPeerKey(incoming.senderId)
+            val conversationId = liveConversationIdFor(canonicalSenderKey)
             val peer = DiscoveredPeer(
-                id = incoming.senderId,
+                id = canonicalSenderKey,
                 name = incoming.senderName.ifBlank { "Bluetooth peer" },
-                address = incoming.senderId,
+                address = canonicalSenderKey,
                 state = PeerConnectionState.CONNECTED
             )
             // Ignore stale incoming messages for deleted conversations?
@@ -953,10 +1003,11 @@ class HybridMessengerRepository(
 
         return try {
             val isGroupMedia = !incoming.groupId.isNullOrBlank()
+            val canonicalSenderKey = if (isGroupMedia) incoming.senderId else resolveCanonicalPeerKey(incoming.senderId)
             val conversationId = if (isGroupMedia) {
                 GroupProtocol.conversationIdFor(incoming.groupId!!)
             } else {
-                liveConversationIdFor(incoming.senderId)
+                liveConversationIdFor(canonicalSenderKey)
             }
             if (deletedConversationDao.isDeleted(conversationId)) {
                 return IncomingPersistResult.DUPLICATE_EXISTS
@@ -984,10 +1035,11 @@ class HybridMessengerRepository(
                     persistGroupAndConversation(stub, "Voice message", incoming.timestampMillis)
                 }
             } else {
+                val canonicalSenderKey = resolveCanonicalPeerKey(incoming.senderId)
                 val peer = DiscoveredPeer(
-                    id = incoming.senderId,
+                    id = canonicalSenderKey,
                     name = incoming.senderName.ifBlank { "Bluetooth peer" },
-                    address = incoming.senderId,
+                    address = canonicalSenderKey,
                     state = PeerConnectionState.CONNECTED
                 )
                 ensureLivePeerConversation(peer, ConnectionState.DIRECT)
@@ -1571,8 +1623,11 @@ class HybridMessengerRepository(
         val targetHandle = conversationDao.getById(conversationId)
             ?.let { contactDao.getById(it.contactId)?.handle }
             .orEmpty()
+        val resolvedNodeId = resolveNodeIdForPeer(targetHandle)
         val relay = meshRelayEngine
-        if (targetHandle.startsWith("node-") && relay != null) {
+        if (resolvedNodeId != null && relay != null &&
+            (targetHandle.startsWith("node-") || isWifiPeerConnected(resolvedNodeId))
+        ) {
             outboxDao.markRetryAttempt(entity.id, OUTBOX_SENDING, null, System.currentTimeMillis())
             updateMessageAndPreviewStatus(
                 conversationId = conversationId,
@@ -1594,7 +1649,7 @@ class HybridMessengerRepository(
             }
             val outcome = relay.originateEnvelope(
                 messageId = entity.id,
-                destinationPeerId = targetHandle,
+                destinationPeerId = resolvedNodeId,
                 payloadType = MeshPayloadType.TEXT,
                 payloadJson = payload
             )
@@ -1937,10 +1992,11 @@ class HybridMessengerRepository(
         val targetHandle = conversationDao.getById(conversationId)
             ?.let { contactDao.getById(it.contactId)?.handle }
             .orEmpty()
+        val resolvedTarget = resolveNodeIdForPeer(targetHandle) ?: targetHandle
         val sender = mediaSenderOverride
-        val result = if (sender != null && targetHandle.isNotBlank()) {
+        val result = if (sender != null && resolvedTarget.isNotBlank()) {
             sender(
-                targetHandle,
+                resolvedTarget,
                 imageMsg,
                 {},
                 { id ->

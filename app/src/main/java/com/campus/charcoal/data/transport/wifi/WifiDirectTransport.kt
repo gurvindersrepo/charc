@@ -129,6 +129,7 @@ class WifiDirectTransport(
     private var serverSocket: ServerSocket? = null
     private var serverJob: Job? = null
     private var clientJob: Job? = null
+    private var discoveryTimeoutJob: Job? = null
     private var receiverRegistered = false
 
     private val receiver = object : BroadcastReceiver() {
@@ -148,6 +149,34 @@ class WifiDirectTransport(
                     }
                     if (!enabled) {
                         closeTcpLayer("Wi-Fi turned off")
+                    }
+                }
+
+                WifiP2pManager.WIFI_P2P_DISCOVERY_CHANGED_ACTION -> {
+                    val discoveryState = intent.getIntExtra(WifiP2pManager.EXTRA_DISCOVERY_STATE, -1)
+                    val activelyDiscovering = discoveryState == WifiP2pManager.WIFI_P2P_DISCOVERY_STARTED
+                    if (!activelyDiscovering) {
+                        discoveryTimeoutJob?.cancel()
+                        discoveryTimeoutJob = null
+                    }
+                    _status.update { current ->
+                        val nextState = when {
+                            sessionsByNodeId.isNotEmpty() -> PeerConnectionState.CONNECTED
+                            current.state == PeerConnectionState.CONNECTING -> PeerConnectionState.CONNECTING
+                            activelyDiscovering -> PeerConnectionState.SEARCHING
+                            current.peers.isNotEmpty() -> PeerConnectionState.AVAILABLE
+                            else -> PeerConnectionState.DISCONNECTED
+                        }
+                        current.copy(
+                            isDiscovering = activelyDiscovering,
+                            state = nextState,
+                            statusMessage = when {
+                                sessionsByNodeId.isNotEmpty() -> current.statusMessage
+                                activelyDiscovering -> "Scanning for nearby Wi-Fi Direct devices…"
+                                current.peers.isNotEmpty() -> "Tap a device to connect via Wi-Fi Direct"
+                                else -> "Scan finished — no Wi-Fi Direct devices found yet"
+                            }
+                        )
                     }
                 }
 
@@ -206,6 +235,7 @@ class WifiDirectTransport(
         if (!receiverRegistered) {
             val filter = IntentFilter().apply {
                 addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
+                addAction(WifiP2pManager.WIFI_P2P_DISCOVERY_CHANGED_ACTION)
                 addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
                 addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
                 addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION)
@@ -245,13 +275,28 @@ class WifiDirectTransport(
         }
         mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
-                _status.update { it.copy(statusMessage = "Wi-Fi Direct scan active") }
+                discoveryTimeoutJob?.cancel()
+                discoveryTimeoutJob = scope.launch {
+                    delay(DISCOVERY_TIMEOUT_MS)
+                    if (_status.value.isDiscovering) {
+                        stopDiscovery()
+                    }
+                }
+                _status.update {
+                    it.copy(
+                        isDiscovering = true,
+                        state = if (sessionsByNodeId.isNotEmpty()) PeerConnectionState.CONNECTED else PeerConnectionState.SEARCHING,
+                        statusMessage = "Scanning for nearby Wi-Fi Direct devices…"
+                    )
+                }
             }
 
             override fun onFailure(reason: Int) {
+                discoveryTimeoutJob?.cancel()
+                discoveryTimeoutJob = null
                 val msg = when (reason) {
                     WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct unsupported on this device"
-                    WifiP2pManager.BUSY -> "Wi-Fi Direct busy — retry shortly"
+                    WifiP2pManager.BUSY -> "Wi-Fi Direct busy — wait 2 seconds and retry"
                     else -> "Wi-Fi Direct scan failed (code $reason)"
                 }
                 _status.update {
@@ -267,10 +312,29 @@ class WifiDirectTransport(
 
     @SuppressLint("MissingPermission")
     fun stopDiscovery() {
+        discoveryTimeoutJob?.cancel()
+        discoveryTimeoutJob = null
         val mgr = manager ?: return
         val ch = channel ?: return
-        mgr.stopPeerDiscovery(ch, null)
-        _status.update { it.copy(isDiscovering = false) }
+        mgr.stopPeerDiscovery(ch, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                _status.update { current ->
+                    current.copy(
+                        isDiscovering = false,
+                        state = when {
+                            sessionsByNodeId.isNotEmpty() -> PeerConnectionState.CONNECTED
+                            current.peers.isNotEmpty() -> PeerConnectionState.AVAILABLE
+                            else -> PeerConnectionState.DISCONNECTED
+                        },
+                        statusMessage = if (sessionsByNodeId.isNotEmpty()) current.statusMessage else "Wi-Fi Direct scan stopped"
+                    )
+                }
+            }
+
+            override fun onFailure(reason: Int) {
+                _status.update { it.copy(isDiscovering = false) }
+            }
+        })
     }
 
     @SuppressLint("MissingPermission")
@@ -762,6 +826,7 @@ class WifiDirectTransport(
         private const val CHUNK_SIZE_BYTES = 16 * 1024
         private const val MAX_MEDIA_BYTES = 10L * 1024L * 1024L
         private const val CONNECT_TIMEOUT_MS = 5_000
+        private const val DISCOVERY_TIMEOUT_MS = 15_000L
         private const val HANDSHAKE_TIMEOUT_MS = 6_000L
         private const val MEDIA_ACK_TIMEOUT_MS = 25_000L
         private const val RETRY_DELAY_MS = 1_000L
