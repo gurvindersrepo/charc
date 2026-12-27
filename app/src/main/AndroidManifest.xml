@@ -10,6 +10,8 @@
 
     <!-- Camera capture for in-app photo messages & profile pictures -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Microphone permission for hold-to-record voice messages -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <!-- Foreground service for background Bluetooth listening -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

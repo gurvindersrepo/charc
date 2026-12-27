@@ -10,5 +10,8 @@ data class Conversation(
     val isLastMessageFromMe: Boolean = false,
     val lastMessageStatus: MessageStatus = MessageStatus.SENT,
     val isPinned: Boolean = false,
-    val pinnedAtMillis: Long? = null
+    val pinnedAtMillis: Long? = null,
+    val isGroup: Boolean = false,
+    val groupId: String? = null,
+    val memberCount: Int = 0
 )

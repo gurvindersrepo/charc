@@ -45,6 +45,10 @@ class ConversationsViewModel(
         messengerRepository.deleteConversation(conversationId)
     }
 
+    fun deleteConversations(conversationIds: Set<String>) {
+        messengerRepository.deleteConversations(conversationIds)
+    }
+
     fun clearAll() {
         messengerRepository.clearAllConversations()
     }

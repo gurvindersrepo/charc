@@ -32,6 +32,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import com.campus.charcoal.data.storage.AudioFormatUtils
+import com.campus.charcoal.data.storage.AudioPlayerManager
+import kotlinx.coroutines.delay
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -213,6 +220,17 @@ fun MessageBubble(
                     )
             ) {
                 Column {
+                    // Sender display name for incoming group messages
+                    if (!isMine && !message.senderDisplayName.isNullOrBlank()) {
+                        Text(
+                            text = message.senderDisplayName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = extended.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(bottom = 2.dp)
+                        )
+                    }
                     // Quoted reply preview
                     if (message.hasReply) {
                         val targetId = message.replyToMessageId
@@ -265,6 +283,12 @@ fun MessageBubble(
                             onImageClick = onImageClick
                         )
                         Spacer(modifier = Modifier.height(5.dp))
+                    } else if (message.isAudio) {
+                        AudioMessageContent(
+                            message = message,
+                            transferProgress = transferProgress
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
                     } else {
                         Text(
                             text = message.text,
@@ -352,6 +376,83 @@ fun MessageBubble(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun AudioMessageContent(
+    message: Message,
+    transferProgress: TransferProgress? = null
+) {
+    val playbackState by AudioPlayerManager.state.collectAsState()
+    val isThisActive = playbackState.activeMessageId == message.id
+    val isPlaying = isThisActive && playbackState.isPlaying
+    val durationMs = if (isThisActive && playbackState.durationMs > 0L) {
+        playbackState.durationMs
+    } else {
+        message.audioDurationMs ?: 0L
+    }
+    val progress = if (isThisActive) playbackState.progress else 0f
+    val localPath = message.imageLocalPath
+
+    LaunchedEffect(isPlaying) {
+        while (isPlaying) {
+            AudioPlayerManager.pollProgress()
+            delay(150L)
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .widthIn(min = 190.dp, max = 250.dp)
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(CircleShape)
+                .background(CharcoalTheme.colors.accent)
+                .clickable(enabled = !localPath.isNullOrBlank()) {
+                    if (!localPath.isNullOrBlank()) {
+                        AudioPlayerManager.togglePlayPause(message.id, localPath, durationMs)
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                contentDescription = if (isPlaying) "Pause" else "Play",
+                tint = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            LinearProgressIndicator(
+                progress = { transferProgress?.fraction ?: progress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp)),
+                color = CharcoalTheme.colors.accent,
+                trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.16f)
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = if (transferProgress != null) {
+                    "Sending ${(transferProgress.fraction * 100).toInt()}%"
+                } else if (isThisActive && (isPlaying || playbackState.positionMs > 0L)) {
+                    "${AudioFormatUtils.formatDuration(playbackState.positionMs)} / ${AudioFormatUtils.formatDuration(durationMs)}"
+                } else if (durationMs > 0L) {
+                    AudioFormatUtils.formatDuration(durationMs)
+                } else {
+                    "Voice message"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

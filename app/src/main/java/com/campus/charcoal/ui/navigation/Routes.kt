@@ -13,6 +13,9 @@ object Routes {
     const val SETTINGS = "settings"
     const val NEARBY = "nearby"
     const val CONNECTION_STATUS = "connection_status"
+    const val CREATE_GROUP = "create_group"
+    const val GROUP_DETAILS = "group_details/{groupId}"
 
     fun chat(conversationId: String): String = "chat/$conversationId"
+    fun groupDetails(groupId: String): String = "group_details/$groupId"
 }

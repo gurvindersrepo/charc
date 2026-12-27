@@ -44,7 +44,9 @@ data class TransportImageMessage(
     val replyToMessageId: String? = null,
     val replyToSenderName: String? = null,
     val replyToPreviewText: String? = null,
-    val replyToIsImage: Boolean = false
+    val replyToIsImage: Boolean = false,
+    val groupId: String? = null,
+    val durationMs: Long? = null
 )
 
 data class TransportReaction(

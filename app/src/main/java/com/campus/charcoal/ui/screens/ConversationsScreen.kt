@@ -23,10 +23,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.GroupAdd
 import androidx.compose.material.icons.outlined.Radar
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -69,15 +72,20 @@ fun ConversationsScreen(
     onConversationClick: (String) -> Unit,
     onTogglePin: (String) -> Unit = {},
     onDeleteConversation: (String) -> Unit = {},
+    onDeleteConversations: (Set<String>) -> Unit = { ids -> ids.forEach(onDeleteConversation) },
     onSearchClick: () -> Unit,
     onNewConversationClick: () -> Unit,
     onProfileClick: () -> Unit,
     onNearbyClick: () -> Unit = {},
+    onCreateGroupClick: () -> Unit = {},
     onSettingsClick: () -> Unit,
     onNetworkStatusClick: () -> Unit
 ) {
     var selectedForMenu by remember { mutableStateOf<Conversation?>(null) }
     var pendingDelete by remember { mutableStateOf<Conversation?>(null) }
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showBulkDeleteDialog by remember { mutableStateOf(false) }
+    val inSelectionMode = selectedIds.isNotEmpty()
     Scaffold(
         modifier = Modifier
             .fillMaxSize()
@@ -109,15 +117,61 @@ fun ConversationsScreen(
                 .statusBarsPadding()
                 .padding(bottom = innerPadding.calculateBottomPadding())
         ) {
-            // Clean app identity top bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(Spacing.TopBarHeight)
-                    .padding(horizontal = Spacing.ScreenHorizontal),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
+            // Clean app identity top bar OR contextual multi-select toolbar
+            if (inSelectionMode) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(Spacing.TopBarHeight)
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { selectedIds = emptySet() }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Cancel selection",
+                                tint = MaterialTheme.colorScheme.onBackground
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "${selectedIds.size} selected",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = {
+                            val allIds = uiState.conversations.map { it.id }.toSet()
+                            selectedIds = if (selectedIds.size == allIds.size) emptySet() else allIds
+                        }) {
+                            Icon(
+                                imageVector = Icons.Rounded.SelectAll,
+                                contentDescription = "Select all",
+                                tint = MaterialTheme.colorScheme.onBackground
+                            )
+                        }
+                        IconButton(onClick = { showBulkDeleteDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Outlined.DeleteOutline,
+                                contentDescription = "Delete selected",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(Spacing.TopBarHeight)
+                        .padding(horizontal = Spacing.ScreenHorizontal),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     BrandMark(size = 24.dp)
                     Spacer(modifier = Modifier.width(10.dp))
@@ -132,6 +186,14 @@ fun ConversationsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
+                    IconButton(onClick = onCreateGroupClick) {
+                        Icon(
+                            imageVector = Icons.Outlined.GroupAdd,
+                            contentDescription = "New group",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
                     IconButton(onClick = onNearbyClick) {
                         Icon(
                             imageVector = Icons.Outlined.Radar,
@@ -162,6 +224,7 @@ fun ConversationsScreen(
                         )
                     }
                 }
+            }
             }
 
             // Quiet search bar entry + offline mesh status trigger
@@ -245,9 +308,9 @@ fun ConversationsScreen(
                     EmptyState(
                         icon = Icons.Outlined.ChatBubbleOutline,
                         title = "No conversations yet",
-                        subtitle = "Start a local chat with a campus contact. Messages remain on-device during this UI preview.",
-                        actionLabel = "New conversation",
-                        onAction = onNewConversationClick
+                        subtitle = "Discover nearby Charcoal phones over Bluetooth to start an offline chat or create a group.",
+                        actionLabel = "Discover nearby devices",
+                        onAction = onNearbyClick
                     )
                 }
             } else {
@@ -263,8 +326,30 @@ fun ConversationsScreen(
                             conversation = conversation,
                             compact = compactMode,
                             showDivider = index < uiState.conversations.lastIndex,
-                            onClick = { onConversationClick(conversation.id) },
-                            onLongClick = { selectedForMenu = conversation }
+                            selectionMode = inSelectionMode,
+                            isSelected = conversation.id in selectedIds,
+                            onClick = {
+                                if (inSelectionMode) {
+                                    selectedIds = if (conversation.id in selectedIds) {
+                                        selectedIds - conversation.id
+                                    } else {
+                                        selectedIds + conversation.id
+                                    }
+                                } else {
+                                    onConversationClick(conversation.id)
+                                }
+                            },
+                            onLongClick = {
+                                if (inSelectionMode) {
+                                    selectedIds = if (conversation.id in selectedIds) {
+                                        selectedIds - conversation.id
+                                    } else {
+                                        selectedIds + conversation.id
+                                    }
+                                } else {
+                                    selectedIds = setOf(conversation.id)
+                                }
+                            }
                         )
                     }
                 }
@@ -341,6 +426,44 @@ fun ConversationsScreen(
                 }
             }
         }
+    }
+
+    if (showBulkDeleteDialog && selectedIds.isNotEmpty()) {
+        val count = selectedIds.size
+        AlertDialog(
+            onDismissRequest = { showBulkDeleteDialog = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = {
+                Text(
+                    text = "Delete $count conversation${if (count == 1) "" else "s"}?",
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Text(
+                    text = "This removes the selected chats, messages, reactions, and unreferenced local media from this phone only.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val toDelete = selectedIds.toSet()
+                        selectedIds = emptySet()
+                        showBulkDeleteDialog = false
+                        onDeleteConversations(toDelete)
+                    }
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBulkDeleteDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 
     val deleteConv = pendingDelete

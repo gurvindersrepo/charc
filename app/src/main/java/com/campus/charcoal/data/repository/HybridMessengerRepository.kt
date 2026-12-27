@@ -6,15 +6,29 @@ import com.campus.charcoal.data.local.CharcoalDatabase
 import com.campus.charcoal.data.local.dao.ContactDao
 import com.campus.charcoal.data.local.dao.ConversationDao
 import com.campus.charcoal.data.local.dao.DeletedConversationDao
+import com.campus.charcoal.data.local.dao.GroupDao
+import com.campus.charcoal.data.local.dao.MeshRelayDao
 import com.campus.charcoal.data.local.dao.MessageDao
 import com.campus.charcoal.data.local.dao.OutboxDao
 import com.campus.charcoal.data.local.dao.ReactionDao
 import com.campus.charcoal.data.local.entity.ContactEntity
 import com.campus.charcoal.data.local.entity.ConversationEntity
 import com.campus.charcoal.data.local.entity.DeletedConversationEntity
+import com.campus.charcoal.data.local.entity.GroupEntity
+import com.campus.charcoal.data.local.entity.GroupMemberEntity
+import com.campus.charcoal.data.local.entity.GroupMessageDeliveryEntity
 import com.campus.charcoal.data.local.entity.MessageEntity
 import com.campus.charcoal.data.local.entity.OutboxEventEntity
 import com.campus.charcoal.data.local.entity.ReactionEntity
+import com.campus.charcoal.data.group.GroupDeliveryStatus
+import com.campus.charcoal.data.group.GroupDeliverySummary
+import com.campus.charcoal.data.group.GroupInfo
+import com.campus.charcoal.data.group.GroupMember
+import com.campus.charcoal.data.group.GroupMessagePayload
+import com.campus.charcoal.data.group.GroupProtocol
+import com.campus.charcoal.data.group.GroupRole
+import com.campus.charcoal.data.group.GroupSyncAction
+import com.campus.charcoal.data.group.GroupSyncPayload
 import com.campus.charcoal.data.mesh.MeshDeliveryState
 import com.campus.charcoal.data.mesh.MeshJson
 import com.campus.charcoal.data.mesh.MeshPayloadType
@@ -74,6 +88,7 @@ class HybridMessengerRepository(
     private val preferencesRepository: PreferencesRepository,
     private val imageStorage: ImageStorageHelper? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val groupDao: GroupDao? = null,
     private val transactionRunner: suspend (suspend () -> Unit) -> Unit = { block -> block() }
 ) : MessengerRepository {
 
@@ -94,6 +109,7 @@ class HybridMessengerRepository(
         transport = transport,
         preferencesRepository = preferencesRepository,
         imageStorage = imageStorage,
+        groupDao = database.groupDao(),
         transactionRunner = { block ->
             database.withTransaction { block() }
         }
@@ -161,6 +177,11 @@ class HybridMessengerRepository(
     }
 
     suspend fun markMeshMessageDelivered(messageId: String) = withContext(ioDispatcher) {
+        val parsedGroup = GroupProtocol.parseEnvelopeId(messageId)
+        if (parsedGroup != null) {
+            markGroupRecipientDelivered(parsedGroup.first, parsedGroup.second)
+            return@withContext
+        }
         val entity = messageDao.getById(messageId) ?: return@withContext
         outboxDao.updateStatus(messageId, OUTBOX_ACKED, null, System.currentTimeMillis())
         updateMessageAndPreviewStatus(
@@ -171,6 +192,418 @@ class HybridMessengerRepository(
             errorReason = null
         )
     }
+
+    // ---- Stage 7: Offline Group Messaging & Membership Sync ----
+
+    fun observeAllGroups(): Flow<List<GroupInfo>> {
+        val dao = groupDao ?: return kotlinx.coroutines.flow.flowOf(emptyList())
+        return dao.observeAllGroups().map { entities ->
+            entities.map { entity ->
+                val members = dao.getMembers(entity.groupId).map { it.toDomain() }
+                entity.toDomain(members)
+            }
+        }
+    }
+
+    fun observeGroup(groupId: String): Flow<GroupInfo?> {
+        val dao = groupDao ?: return kotlinx.coroutines.flow.flowOf(null)
+        return combine(dao.observeGroup(groupId), dao.observeMembers(groupId)) { group, members ->
+            group?.toDomain(members.map { it.toDomain() })
+        }
+    }
+
+    fun observeGroupDeliveries(groupId: String): Flow<Map<String, GroupDeliverySummary>> {
+        val dao = groupDao ?: return kotlinx.coroutines.flow.flowOf(emptyMap())
+        return dao.observeDeliveriesForGroup(groupId).map { rows ->
+            rows.groupBy { it.messageId }.mapValues { (msgId, list) ->
+                GroupDeliverySummary(
+                    messageId = msgId,
+                    totalRecipients = list.size,
+                    deliveredCount = list.count { it.status == GroupDeliveryStatus.DELIVERED.name },
+                    sentCount = list.count { it.status == GroupDeliveryStatus.SENT.name },
+                    queuedCount = list.count { it.status == GroupDeliveryStatus.QUEUED.name },
+                    failedCount = list.count { it.status == GroupDeliveryStatus.FAILED.name }
+                )
+            }
+        }
+    }
+
+    suspend fun createGroup(name: String, selectedMembers: List<GroupMember>): GroupInfo? =
+        withContext(ioDispatcher) {
+            val dao = groupDao ?: return@withContext null
+            val trimmedName = name.trim()
+            if (trimmedName.isEmpty()) return@withContext null
+            val now = System.currentTimeMillis()
+            val myNodeId = preferencesRepository.localNodeId.value
+            val myName = preferencesRepository.userProfile.value.displayName.ifBlank { "Me" }
+            val groupId = "${GroupProtocol.GROUP_ID_PREFIX}${UUID.randomUUID().toString().replace("-", "").take(10)}"
+            val colorIndex = kotlin.math.abs(groupId.hashCode()) % 8
+
+            val memberMap = LinkedHashMap<String, GroupMember>()
+            memberMap[myNodeId] = GroupMember(myNodeId, myName, GroupRole.OWNER, now)
+            selectedMembers.forEach { m ->
+                if (m.peerId.isNotBlank() && m.peerId != myNodeId) {
+                    memberMap[m.peerId] = m.copy(role = GroupRole.MEMBER, joinedAtMillis = now)
+                }
+            }
+            val members = memberMap.values.toList()
+            val info = GroupInfo(
+                groupId = groupId,
+                name = trimmedName,
+                ownerPeerId = myNodeId,
+                version = 1,
+                avatarColorIndex = colorIndex,
+                members = members,
+                createdAtMillis = now,
+                updatedAtMillis = now
+            )
+
+            persistGroupAndConversation(info, "Group created · ${members.size} members", now)
+            propagateGroupSync(
+                info = info,
+                action = GroupSyncAction.CREATE,
+                recipients = members.filter { it.peerId != myNodeId }.map { it.peerId }
+            )
+            info
+        }
+
+    suspend fun addMembersToGroup(groupId: String, newMembers: List<GroupMember>): Boolean =
+        withContext(ioDispatcher) {
+            val dao = groupDao ?: return@withContext false
+            val existing = dao.getGroup(groupId) ?: return@withContext false
+            val myNodeId = preferencesRepository.localNodeId.value
+            if (existing.ownerPeerId != myNodeId) return@withContext false
+            val currentMembers = dao.getMembers(groupId).map { it.toDomain() }
+            val existingIds = currentMembers.map { it.peerId }.toSet()
+            val now = System.currentTimeMillis()
+            val additions = newMembers
+                .filter { it.peerId.isNotBlank() && it.peerId !in existingIds }
+                .map { it.copy(role = GroupRole.MEMBER, joinedAtMillis = now) }
+            if (additions.isEmpty()) return@withContext false
+
+            val updatedMembers = currentMembers + additions
+            val updated = existing.copy(version = existing.version + 1, updatedAtMillis = now)
+                .toDomain(updatedMembers)
+            persistGroupAndConversation(updated, "${additions.size} member(s) added", now)
+            propagateGroupSync(
+                info = updated,
+                action = GroupSyncAction.UPDATE_MEMBERS,
+                recipients = updatedMembers.filter { it.peerId != myNodeId }.map { it.peerId }
+            )
+            true
+        }
+
+    suspend fun removeMemberFromGroup(groupId: String, targetPeerId: String): Boolean =
+        withContext(ioDispatcher) {
+            val dao = groupDao ?: return@withContext false
+            val existing = dao.getGroup(groupId) ?: return@withContext false
+            val myNodeId = preferencesRepository.localNodeId.value
+            if (existing.ownerPeerId != myNodeId || targetPeerId == myNodeId) return@withContext false
+            val currentMembers = dao.getMembers(groupId).map { it.toDomain() }
+            if (currentMembers.none { it.peerId == targetPeerId }) return@withContext false
+
+            val now = System.currentTimeMillis()
+            val updatedMembers = currentMembers.filter { it.peerId != targetPeerId }
+            val updated = existing.copy(version = existing.version + 1, updatedAtMillis = now)
+                .toDomain(updatedMembers)
+            persistGroupAndConversation(updated, "Member removed", now)
+            val notifyList = (updatedMembers.map { it.peerId } + targetPeerId)
+                .filter { it != myNodeId }
+                .distinct()
+            propagateGroupSync(
+                info = updated,
+                action = GroupSyncAction.REMOVE_MEMBER,
+                recipients = notifyList,
+                targetPeerId = targetPeerId
+            )
+            true
+        }
+
+    suspend fun renameGroup(groupId: String, newName: String): Boolean =
+        withContext(ioDispatcher) {
+            val dao = groupDao ?: return@withContext false
+            val trimmed = newName.trim()
+            if (trimmed.isEmpty() || trimmed.length > 48) return@withContext false
+            val existing = dao.getGroup(groupId) ?: return@withContext false
+            val myNodeId = preferencesRepository.localNodeId.value
+            if (existing.ownerPeerId != myNodeId) return@withContext false
+            if (existing.name == trimmed) return@withContext true
+
+            val members = dao.getMembers(groupId).map { it.toDomain() }
+            val now = System.currentTimeMillis()
+            val updated = existing.copy(
+                name = trimmed,
+                version = existing.version + 1,
+                updatedAtMillis = now
+            ).toDomain(members)
+            persistGroupAndConversation(updated, "Renamed to $trimmed", now)
+            propagateGroupSync(
+                info = updated,
+                action = GroupSyncAction.RENAME,
+                recipients = members.filter { it.peerId != myNodeId }.map { it.peerId }
+            )
+            true
+        }
+
+    suspend fun leaveGroup(groupId: String): Boolean = withContext(ioDispatcher) {
+        val dao = groupDao ?: return@withContext false
+        val existing = dao.getGroup(groupId) ?: return@withContext false
+        val myNodeId = preferencesRepository.localNodeId.value
+        val currentMembers = dao.getMembers(groupId).map { it.toDomain() }
+        val remaining = currentMembers.filter { it.peerId != myNodeId }
+        val now = System.currentTimeMillis()
+        val updated = existing.copy(version = existing.version + 1, updatedAtMillis = now)
+            .toDomain(remaining)
+        propagateGroupSync(
+            info = updated,
+            action = GroupSyncAction.LEAVE,
+            recipients = remaining.map { it.peerId },
+            targetPeerId = myNodeId
+        )
+        deleteGroupLocally(groupId)
+        true
+    }
+
+    suspend fun deleteGroupLocally(groupId: String) = withContext(ioDispatcher) {
+        val dao = groupDao ?: return@withContext
+        val convId = GroupProtocol.conversationIdFor(groupId)
+        transactionRunner {
+            dao.clearDeliveriesForGroup(groupId)
+            dao.clearMembers(groupId)
+            dao.deleteGroup(groupId)
+            reactionDao.deleteForConversation(convId)
+            outboxDao.deleteForConversation(convId)
+            messageDao.deleteForConversation(convId)
+            conversationDao.deleteById(convId)
+        }
+    }
+
+    internal suspend fun applyIncomingGroupSync(
+        sync: GroupSyncPayload,
+        originPeerId: String
+    ): IncomingPersistResult {
+        val dao = groupDao ?: return IncomingPersistResult.FAILED
+        val existingEntity = dao.getGroup(sync.groupId)
+        val existing = existingEntity?.let { entity ->
+            entity.toDomain(dao.getMembers(entity.groupId).map { it.toDomain() })
+        }
+        if (!GroupProtocol.validateIncomingSync(existing, sync, originPeerId)) {
+            return IncomingPersistResult.DUPLICATE_EXISTS
+        }
+
+        val myNodeId = preferencesRepository.localNodeId.value
+        val info = GroupInfo(
+            groupId = sync.groupId,
+            name = sync.name,
+            ownerPeerId = sync.ownerPeerId,
+            version = sync.version,
+            avatarColorIndex = sync.avatarColorIndex,
+            members = sync.members,
+            createdAtMillis = existing?.createdAtMillis ?: sync.timestampMillis,
+            updatedAtMillis = sync.timestampMillis
+        )
+        val preview = when (sync.action) {
+            GroupSyncAction.CREATE -> "Group created · ${sync.members.size} members"
+            GroupSyncAction.UPDATE_MEMBERS -> "Group members updated"
+            GroupSyncAction.REMOVE_MEMBER -> if (sync.targetPeerId == myNodeId) "You were removed" else "Member removed"
+            GroupSyncAction.LEAVE -> "A member left the group"
+            GroupSyncAction.RENAME -> "Renamed to ${sync.name}"
+        }
+        persistGroupAndConversation(info, preview, sync.timestampMillis)
+        return IncomingPersistResult.PERSISTED
+    }
+
+    internal suspend fun applyIncomingGroupMessage(msg: GroupMessagePayload): IncomingPersistResult {
+        val dao = groupDao ?: return IncomingPersistResult.FAILED
+        val convId = GroupProtocol.conversationIdFor(msg.groupId)
+        if (deletedConversationDao.isDeleted(convId)) return IncomingPersistResult.DUPLICATE_EXISTS
+
+        // Ensure group conversation exists even if GROUP_MESSAGE arrives before GROUP_SYNC
+        if (dao.getGroup(msg.groupId) == null) {
+            val myNodeId = preferencesRepository.localNodeId.value
+            val myName = preferencesRepository.userProfile.value.displayName.ifBlank { "Me" }
+            val stub = GroupInfo(
+                groupId = msg.groupId,
+                name = "Group (${msg.groupId.takeLast(6)})",
+                ownerPeerId = msg.senderId,
+                version = 1,
+                avatarColorIndex = kotlin.math.abs(msg.groupId.hashCode()) % 8,
+                members = listOf(
+                    GroupMember(msg.senderId, msg.senderName, GroupRole.OWNER, msg.timestampMillis),
+                    GroupMember(myNodeId, myName, GroupRole.MEMBER, msg.timestampMillis)
+                ),
+                createdAtMillis = msg.timestampMillis,
+                updatedAtMillis = msg.timestampMillis
+            )
+            persistGroupAndConversation(stub, msg.text, msg.timestampMillis)
+        }
+
+        if (messageDao.getById(msg.messageId) != null) {
+            return IncomingPersistResult.DUPLICATE_EXISTS
+        }
+
+        val localTs = nextLocalTimestamp(convId)
+        val entity = MessageEntity(
+            id = msg.messageId,
+            conversationId = convId,
+            senderId = msg.senderId,
+            text = msg.text,
+            timestampMillis = localTs,
+            dateGroupLabel = formatDateGroup(localTs),
+            isFromMe = false,
+            status = MessageStatus.DELIVERED.name,
+            errorReason = null,
+            messageType = MessageType.TEXT.name,
+            replyToMessageId = msg.replyToMessageId,
+            replyToSenderName = msg.replyToSenderName,
+            replyToPreviewText = msg.replyToPreviewText,
+            replyToIsImage = msg.replyToIsImage,
+            senderDisplayName = msg.senderName
+        )
+        val rowId = messageDao.insertIgnore(entity)
+        if (rowId == -1L) {
+            return if (messageDao.getById(msg.messageId) != null) {
+                IncomingPersistResult.DUPLICATE_EXISTS
+            } else {
+                IncomingPersistResult.FAILED
+            }
+        }
+        val isOpen = activeConversationId == convId
+        conversationDao.updateLatestMessage(
+            conversationId = convId,
+            preview = "${msg.senderName}: ${msg.text}",
+            timestamp = localTs,
+            isFromMe = false,
+            status = MessageStatus.DELIVERED.name,
+            incrementUnread = !isOpen
+        )
+        return IncomingPersistResult.PERSISTED
+    }
+
+    internal suspend fun markGroupRecipientDelivered(messageId: String, recipientPeerId: String) {
+        val dao = groupDao ?: return
+        val now = System.currentTimeMillis()
+        dao.updateDeliveryStatus(messageId, recipientPeerId, GroupDeliveryStatus.DELIVERED.name, now)
+        val all = dao.getDeliveriesForMessage(messageId)
+        if (all.isNotEmpty() && all.all { it.status == GroupDeliveryStatus.DELIVERED.name }) {
+            val entity = messageDao.getById(messageId) ?: return
+            outboxDao.updateStatus(messageId, OUTBOX_ACKED, null, now)
+            updateMessageAndPreviewStatus(
+                conversationId = entity.conversationId,
+                messageId = messageId,
+                expectedTimestamp = entity.timestampMillis,
+                status = MessageStatus.DELIVERED,
+                errorReason = null
+            )
+        }
+    }
+
+    private suspend fun persistGroupAndConversation(info: GroupInfo, preview: String, ts: Long) {
+        val dao = groupDao ?: return
+        val contactId = GroupProtocol.contactIdFor(info.groupId)
+        val convId = GroupProtocol.conversationIdFor(info.groupId)
+        transactionRunner {
+            dao.upsertGroup(
+                GroupEntity(
+                    groupId = info.groupId,
+                    name = info.name,
+                    ownerPeerId = info.ownerPeerId,
+                    version = info.version,
+                    avatarColorIndex = info.avatarColorIndex,
+                    createdAtMillis = info.createdAtMillis,
+                    updatedAtMillis = info.updatedAtMillis
+                )
+            )
+            dao.clearMembers(info.groupId)
+            dao.upsertMembers(
+                info.members.map { m ->
+                    GroupMemberEntity(
+                        groupId = info.groupId,
+                        peerId = m.peerId,
+                        displayName = m.displayName,
+                        role = m.role.name,
+                        joinedAtMillis = m.joinedAtMillis
+                    )
+                }
+            )
+            contactDao.upsert(
+                ContactEntity(
+                    id = contactId,
+                    displayName = info.name,
+                    handle = info.groupId,
+                    department = "${info.members.size} members",
+                    locationHint = "Group chat",
+                    connectionState = ConnectionState.RELAYED.name,
+                    lastSeenLabel = "${info.members.size} members",
+                    avatarColorIndex = info.avatarColorIndex,
+                    hopCount = 0,
+                    isTrusted = true
+                )
+            )
+            val existingConv = conversationDao.getById(convId)
+            if (existingConv == null) {
+                conversationDao.upsert(
+                    ConversationEntity(
+                        id = convId,
+                        contactId = contactId,
+                        lastMessagePreview = preview,
+                        lastMessageTimestamp = ts,
+                        unreadCount = 0,
+                        isLastMessageFromMe = false,
+                        lastMessageStatus = MessageStatus.SENT.name,
+                        isPinned = false,
+                        pinnedAtMillis = null
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun propagateGroupSync(
+        info: GroupInfo,
+        action: GroupSyncAction,
+        recipients: List<String>,
+        targetPeerId: String? = null
+    ) {
+        val relay = meshRelayEngine ?: return
+        val syncPayload = GroupSyncPayload(
+            groupId = info.groupId,
+            name = info.name,
+            ownerPeerId = info.ownerPeerId,
+            version = info.version,
+            action = action,
+            avatarColorIndex = info.avatarColorIndex,
+            members = info.members,
+            targetPeerId = targetPeerId,
+            timestampMillis = info.updatedAtMillis
+        ).toJsonString()
+        recipients.distinct().forEach { peerId ->
+            relay.originateEnvelope(
+                messageId = "gsync|${info.groupId}|v${info.version}|$peerId",
+                destinationPeerId = peerId,
+                payloadType = MeshPayloadType.GROUP_SYNC,
+                payloadJson = syncPayload
+            )
+        }
+    }
+
+    private fun GroupEntity.toDomain(members: List<GroupMember>) = GroupInfo(
+        groupId = groupId,
+        name = name,
+        ownerPeerId = ownerPeerId,
+        version = version,
+        avatarColorIndex = avatarColorIndex,
+        members = members,
+        createdAtMillis = createdAtMillis,
+        updatedAtMillis = updatedAtMillis
+    )
+
+    private fun GroupMemberEntity.toDomain() = GroupMember(
+        peerId = peerId,
+        displayName = displayName,
+        role = runCatching { GroupRole.valueOf(role) }.getOrDefault(GroupRole.MEMBER),
+        joinedAtMillis = joinedAtMillis
+    )
 
     private val _reconnectedFailedCount = MutableStateFlow(0)
     val reconnectedFailedCount: StateFlow<Int> = _reconnectedFailedCount.asStateFlow()
@@ -193,18 +626,10 @@ class HybridMessengerRepository(
         }
     }
 
-    override val contacts: Flow<List<Contact>> = combine(
-        liveContactsFlow,
-        demoRepository.contacts
-    ) { live, demo ->
-        live + demo
-    }
+    override val contacts: Flow<List<Contact>> = liveContactsFlow
 
-    override val conversations: Flow<List<Conversation>> = combine(
-        liveConversationsFlow,
-        demoRepository.conversations
-    ) { live, demo ->
-        (live + demo).sortedWith(
+    override val conversations: Flow<List<Conversation>> = liveConversationsFlow.map { list ->
+        list.sortedWith(
             compareByDescending<Conversation> { it.isPinned }
                 .thenByDescending { if (it.isPinned) (it.pinnedAtMillis ?: 0L) else 0L }
                 .thenByDescending { it.lastMessageTimestamp }
@@ -480,34 +905,67 @@ class HybridMessengerRepository(
         }
 
         return try {
-            val conversationId = liveConversationIdFor(incoming.senderId)
+            val isGroupMedia = !incoming.groupId.isNullOrBlank()
+            val conversationId = if (isGroupMedia) {
+                GroupProtocol.conversationIdFor(incoming.groupId!!)
+            } else {
+                liveConversationIdFor(incoming.senderId)
+            }
             if (deletedConversationDao.isDeleted(conversationId)) {
                 return IncomingPersistResult.DUPLICATE_EXISTS
             }
-            val peer = DiscoveredPeer(
-                id = incoming.senderId,
-                name = incoming.senderName.ifBlank { "Bluetooth peer" },
-                address = incoming.senderId,
-                state = PeerConnectionState.CONNECTED
-            )
-            ensureLivePeerConversation(peer, ConnectionState.DIRECT)
+
+            if (isGroupMedia) {
+                val gId = incoming.groupId!!
+                val dao = groupDao
+                if (dao != null && dao.getGroup(gId) == null) {
+                    val myNodeId = preferencesRepository.localNodeId.value
+                    val myName = preferencesRepository.userProfile.value.displayName.ifBlank { "Me" }
+                    val stub = GroupInfo(
+                        groupId = gId,
+                        name = "Group (${gId.takeLast(6)})",
+                        ownerPeerId = incoming.senderId,
+                        version = 1,
+                        avatarColorIndex = kotlin.math.abs(gId.hashCode()) % 8,
+                        members = listOf(
+                            GroupMember(incoming.senderId, incoming.senderName, GroupRole.OWNER, incoming.timestampMillis),
+                            GroupMember(myNodeId, myName, GroupRole.MEMBER, incoming.timestampMillis)
+                        ),
+                        createdAtMillis = incoming.timestampMillis,
+                        updatedAtMillis = incoming.timestampMillis
+                    )
+                    persistGroupAndConversation(stub, "Voice message", incoming.timestampMillis)
+                }
+            } else {
+                val peer = DiscoveredPeer(
+                    id = incoming.senderId,
+                    name = incoming.senderName.ifBlank { "Bluetooth peer" },
+                    address = incoming.senderId,
+                    state = PeerConnectionState.CONNECTED
+                )
+                ensureLivePeerConversation(peer, ConnectionState.DIRECT)
+            }
 
             if (messageDao.getById(incoming.id) != null) {
                 return IncomingPersistResult.DUPLICATE_EXISTS
             }
 
             val localTimestamp = nextLocalTimestamp(conversationId)
+            val isIncomingAudio = incoming.mimeType.startsWith("audio/", ignoreCase = true) ||
+                incoming.id.startsWith("aud-")
+            val displayText = if (isIncomingAudio) "Voice message" else "Photo"
+            val previewText = if (isGroupMedia) "${incoming.senderName}: $displayText" else displayText
             val entity = MessageEntity(
                 id = incoming.id,
                 conversationId = conversationId,
                 senderId = incoming.senderId,
-                text = "Photo",
+                text = displayText,
                 timestampMillis = localTimestamp,
                 dateGroupLabel = formatDateGroup(localTimestamp),
                 isFromMe = false,
                 status = MessageStatus.DELIVERED.name,
                 errorReason = null,
-                messageType = MessageType.IMAGE.name,
+                messageType = if (isIncomingAudio) MessageType.AUDIO.name else MessageType.IMAGE.name,
                 imageLocalPath = incoming.localPath,
                 imageMimeType = incoming.mimeType,
                 imageSizeBytes = incoming.sizeBytes,
@@ -515,7 +973,9 @@ class HybridMessengerRepository(
                 replyToMessageId = incoming.replyToMessageId,
                 replyToSenderName = incoming.replyToSenderName,
                 replyToPreviewText = incoming.replyToPreviewText,
-                replyToIsImage = incoming.replyToIsImage
+                replyToIsImage = incoming.replyToIsImage,
+                senderDisplayName = if (isGroupMedia) incoming.senderName else null,
+                audioDurationMs = incoming.durationMs
             )
 
             val rowId = messageDao.insertIgnore(entity)
@@ -530,7 +990,7 @@ class HybridMessengerRepository(
             val isOpen = activeConversationId == conversationId
             conversationDao.updateLatestMessage(
                 conversationId = conversationId,
-                preview = "Photo",
+                preview = previewText,
                 timestamp = localTimestamp,
                 isFromMe = false,
                 status = MessageStatus.DELIVERED.name,
@@ -758,6 +1218,10 @@ class HybridMessengerRepository(
      * Records a tombstone so stale Bluetooth sync/reconnect events never resurrect the chat.
      * Deletes local media files ONLY when no other message references them.
      */
+    override fun deleteConversations(conversationIds: Set<String>) {
+        conversationIds.toList().forEach { deleteConversation(it) }
+    }
+
     override fun deleteConversation(conversationId: String) {
         if (!isLiveConversation(conversationId)) {
             demoRepository.deleteConversation(conversationId)
@@ -857,6 +1321,87 @@ class HybridMessengerRepository(
             )
 
             transmitPersistedMessage(conversationId, pendingEntity, localName)
+        }
+    }
+
+    override fun sendAudio(
+        conversationId: String,
+        localPath: String,
+        durationMs: Long,
+        replyTo: ReplyPreview?
+    ) {
+        if (!isLiveConversation(conversationId)) return
+        val file = File(localPath)
+        if (!file.exists() || file.length() <= 0L) return
+
+        val messageId = "aud-${UUID.randomUUID()}"
+        val localName = preferencesRepository.userProfile.value.displayName
+            .ifBlank { "Charcoal peer" }
+
+        scope.launch {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buf = ByteArray(8 * 1024)
+                var read = input.read(buf)
+                while (read != -1) {
+                    digest.update(buf, 0, read)
+                    read = input.read(buf)
+                }
+            }
+            val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
+            val localTimestamp = nextLocalTimestamp(conversationId)
+            val peerId = conversationDao.getById(conversationId)
+                ?.let { contactDao.getById(it.contactId)?.handle }
+                .orEmpty()
+
+            val pendingEntity = MessageEntity(
+                id = messageId,
+                conversationId = conversationId,
+                senderId = SELF_SENDER_ID,
+                text = "Voice message",
+                timestampMillis = localTimestamp,
+                dateGroupLabel = formatDateGroup(localTimestamp),
+                isFromMe = true,
+                status = MessageStatus.PENDING.name,
+                errorReason = null,
+                messageType = MessageType.AUDIO.name,
+                imageLocalPath = file.absolutePath,
+                imageMimeType = "audio/mp4",
+                imageSizeBytes = file.length(),
+                imageSha256 = sha256,
+                replyToMessageId = replyTo?.messageId,
+                replyToSenderName = replyTo?.senderName,
+                replyToPreviewText = replyTo?.snippet,
+                replyToIsImage = replyTo?.isImage ?: false,
+                audioDurationMs = durationMs.coerceAtLeast(0L)
+            )
+
+            val insertedRow = messageDao.insertIgnore(pendingEntity)
+            if (insertedRow == -1L) return@launch
+
+            outboxDao.upsert(
+                OutboxEventEntity(
+                    eventId = messageId,
+                    conversationId = conversationId,
+                    peerId = peerId,
+                    eventType = EVENT_IMAGE, // Reuses the existing chunked binary transfer pipeline
+                    payloadJson = """{"messageId":"${escapeJson(messageId)}"}""",
+                    status = OUTBOX_QUEUED,
+                    createdAtMillis = localTimestamp,
+                    updatedAtMillis = localTimestamp
+                )
+            )
+
+            conversationDao.updateLatestMessage(
+                conversationId = conversationId,
+                preview = "Voice message",
+                timestamp = localTimestamp,
+                isFromMe = true,
+                status = MessageStatus.PENDING.name,
+                incrementUnread = false
+            )
+
+            transmitPersistedImage(conversationId, pendingEntity, localName)
         }
     }
 
@@ -960,6 +1505,12 @@ class HybridMessengerRepository(
         entity: MessageEntity,
         senderName: String
     ) {
+        val groupId = GroupProtocol.groupIdFromConversation(conversationId)
+        if (groupId != null) {
+            transmitGroupMessage(groupId, conversationId, entity, senderName)
+            return
+        }
+
         val targetHandle = conversationDao.getById(conversationId)
             ?.let { contactDao.getById(it.contactId)?.handle }
             .orEmpty()
@@ -1077,6 +1628,127 @@ class HybridMessengerRepository(
         applySendResult(conversationId, entity.id, entity.timestampMillis, result)
     }
 
+    private suspend fun transmitGroupMessage(
+        groupId: String,
+        conversationId: String,
+        entity: MessageEntity,
+        senderName: String
+    ) {
+        val dao = groupDao
+        val relay = meshRelayEngine
+        if (dao == null || relay == null) {
+            updateMessageAndPreviewStatus(
+                conversationId = conversationId,
+                messageId = entity.id,
+                expectedTimestamp = entity.timestampMillis,
+                status = MessageStatus.FAILED,
+                errorReason = "Group mesh relay unavailable"
+            )
+            return
+        }
+
+        val myNodeId = preferencesRepository.localNodeId.value
+        val recipients = dao.getMembers(groupId)
+            .map { it.peerId }
+            .filter { it != myNodeId }
+            .distinct()
+
+        if (recipients.isEmpty()) {
+            updateMessageAndPreviewStatus(
+                conversationId = conversationId,
+                messageId = entity.id,
+                expectedTimestamp = entity.timestampMillis,
+                status = MessageStatus.SENT,
+                errorReason = null
+            )
+            return
+        }
+
+        val payloadJson = GroupMessagePayload(
+            groupId = groupId,
+            messageId = entity.id,
+            senderId = myNodeId,
+            senderName = senderName,
+            text = entity.text,
+            timestampMillis = entity.timestampMillis,
+            replyToMessageId = entity.replyToMessageId,
+            replyToSenderName = entity.replyToSenderName,
+            replyToPreviewText = entity.replyToPreviewText,
+            replyToIsImage = entity.replyToIsImage
+        ).toJsonString()
+
+        var sentCount = 0
+        var queuedCount = 0
+        var deliveredCount = 0
+        val now = System.currentTimeMillis()
+
+        // Recipient-based delivery: send individually to each intended group member (no blind broadcast)
+        for (recipientId in recipients) {
+            dao.upsertDelivery(
+                GroupMessageDeliveryEntity(
+                    messageId = entity.id,
+                    groupId = groupId,
+                    recipientPeerId = recipientId,
+                    status = GroupDeliveryStatus.QUEUED.name,
+                    updatedAtMillis = now
+                )
+            )
+            val envId = GroupProtocol.envelopeIdForRecipient(entity.id, recipientId)
+            val outcome = relay.originateEnvelope(
+                messageId = envId,
+                destinationPeerId = recipientId,
+                payloadType = MeshPayloadType.GROUP_MESSAGE,
+                payloadJson = payloadJson
+            )
+            // Respect synchronous E2E ACK that may already have marked this recipient DELIVERED
+            val existingRow = dao.getDeliveriesForMessage(entity.id)
+                .firstOrNull { it.recipientPeerId == recipientId }
+            if (existingRow?.status == GroupDeliveryStatus.DELIVERED.name) {
+                deliveredCount += 1
+                continue
+            }
+            when (outcome.deliveryState) {
+                MeshDeliveryState.ACKNOWLEDGED_BY_DESTINATION,
+                MeshDeliveryState.REACHED_DESTINATION -> {
+                    dao.updateDeliveryStatus(entity.id, recipientId, GroupDeliveryStatus.DELIVERED.name, now)
+                    deliveredCount += 1
+                }
+                MeshDeliveryState.FORWARDED_TO_RELAY -> {
+                    dao.updateDeliveryStatus(entity.id, recipientId, GroupDeliveryStatus.SENT.name, now)
+                    sentCount += 1
+                }
+                MeshDeliveryState.ACCEPTED_LOCAL -> {
+                    dao.updateDeliveryStatus(entity.id, recipientId, GroupDeliveryStatus.QUEUED.name, now)
+                    queuedCount += 1
+                }
+                else -> {
+                    dao.updateDeliveryStatus(entity.id, recipientId, GroupDeliveryStatus.FAILED.name, now)
+                }
+            }
+        }
+
+        val overallStatus = when {
+            deliveredCount == recipients.size -> MessageStatus.DELIVERED
+            sentCount > 0 || deliveredCount > 0 -> MessageStatus.SENT
+            queuedCount > 0 -> MessageStatus.PENDING
+            else -> MessageStatus.FAILED
+        }
+        val err = if (overallStatus == MessageStatus.FAILED) "No recipients reachable" else null
+        outboxDao.updateStatus(
+            entity.id,
+            if (overallStatus == MessageStatus.DELIVERED) OUTBOX_ACKED else if (overallStatus == MessageStatus.FAILED) OUTBOX_FAILED else OUTBOX_QUEUED,
+            err,
+            System.currentTimeMillis()
+        )
+        updateMessageAndPreviewStatus(
+            conversationId = conversationId,
+            messageId = entity.id,
+            expectedTimestamp = entity.timestampMillis,
+            status = overallStatus,
+            errorReason = err
+        )
+    }
+
     private suspend fun transmitPersistedImage(
         conversationId: String,
         entity: MessageEntity,
@@ -1105,6 +1777,7 @@ class HybridMessengerRepository(
             errorReason = null
         )
 
+        val groupId = GroupProtocol.groupIdFromConversation(conversationId)
         val imageMsg = TransportImageMessage(
             id = entity.id,
             senderId = SELF_SENDER_ID,
@@ -1118,8 +1791,73 @@ class HybridMessengerRepository(
             replyToMessageId = entity.replyToMessageId,
             replyToSenderName = entity.replyToSenderName,
             replyToPreviewText = entity.replyToPreviewText,
-            replyToIsImage = entity.replyToIsImage
+            replyToIsImage = entity.replyToIsImage,
+            groupId = groupId,
+            durationMs = entity.audioDurationMs
         )
+
+        if (groupId != null) {
+            val dao = groupDao
+            val myNodeId = preferencesRepository.localNodeId.value
+            val recipients = dao?.getMembers(groupId)
+                ?.map { it.peerId }
+                ?.filter { it != myNodeId }
+                ?.distinct()
+                .orEmpty()
+            if (recipients.isEmpty()) {
+                applySendResult(
+                    conversationId,
+                    entity.id,
+                    entity.timestampMillis,
+                    SendResult.Failed(entity.id, "No group members to send to")
+                )
+                return
+            }
+            var deliveredCount = 0
+            for (recipientId in recipients) {
+                val res = transport.sendMediaToPeer(
+                    peerNodeIdOrAddress = recipientId,
+                    image = imageMsg,
+                    onLocalSent = { id ->
+                        updateMessageAndPreviewStatus(
+                            conversationId = conversationId,
+                            messageId = id,
+                            expectedTimestamp = entity.timestampMillis,
+                            status = MessageStatus.SENT,
+                            errorReason = null
+                        )
+                    }
+                )
+                if (res is SendResult.Delivered) {
+                    deliveredCount += 1
+                    dao?.updateDeliveryStatus(
+                        entity.id,
+                        recipientId,
+                        GroupDeliveryStatus.DELIVERED.name,
+                        System.currentTimeMillis()
+                    )
+                }
+            }
+            val finalResult = when {
+                deliveredCount == recipients.size -> SendResult.Delivered(entity.id)
+                deliveredCount > 0 -> {
+                    updateMessageAndPreviewStatus(
+                        conversationId = conversationId,
+                        messageId = entity.id,
+                        expectedTimestamp = entity.timestampMillis,
+                        status = MessageStatus.SENT,
+                        errorReason = "Sent to $deliveredCount/${recipients.size} directly connected members"
+                    )
+                    return
+                }
+                else -> SendResult.Failed(
+                    entity.id,
+                    "Group members not directly connected (multi-hop media relay not yet supported)"
+                )
+            }
+            applySendResult(conversationId, entity.id, entity.timestampMillis, finalResult)
+            return
+        }
 
         val result = transport.sendImage(
             image = imageMsg,
@@ -1215,7 +1953,7 @@ class HybridMessengerRepository(
     }
 
     private fun isLiveConversation(conversationId: String): Boolean {
-        return conversationId.startsWith("conv-peer-")
+        return conversationId.startsWith("conv-peer-") || GroupProtocol.isGroupConversation(conversationId)
     }
 
     private fun ContactEntity.toDomain(): Contact {
@@ -1237,6 +1975,12 @@ class HybridMessengerRepository(
     }
 
     private fun ConversationEntity.toDomain(contact: Contact): Conversation {
+        val groupId = GroupProtocol.groupIdFromConversation(id)
+        val parsedMembers = if (groupId != null) {
+            contact.department.substringBefore(" ").toIntOrNull() ?: 0
+        } else {
+            0
+        }
         return Conversation(
             id = id,
             contact = contact,
@@ -1248,7 +1992,10 @@ class HybridMessengerRepository(
             lastMessageStatus = runCatching { MessageStatus.valueOf(lastMessageStatus) }
                 .getOrDefault(MessageStatus.SENT),
             isPinned = isPinned,
-            pinnedAtMillis = pinnedAtMillis
+            pinnedAtMillis = pinnedAtMillis,
+            isGroup = groupId != null,
+            groupId = groupId,
+            memberCount = parsedMembers
         )
     }
 
@@ -1275,7 +2022,9 @@ class HybridMessengerRepository(
             replyToSenderName = replyToSenderName,
             replyToPreviewText = replyToPreviewText,
             replyToIsImage = replyToIsImage,
-            reactions = reactions
+            reactions = reactions,
+            senderDisplayName = senderDisplayName,
+            audioDurationMs = audioDurationMs
         )
     }
 

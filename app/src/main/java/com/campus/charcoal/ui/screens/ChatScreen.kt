@@ -77,7 +77,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.campus.charcoal.data.storage.AudioRecorderHelper
 import com.campus.charcoal.data.transport.BluetoothPermissions
+import kotlinx.coroutines.delay
 import com.campus.charcoal.data.transport.PeerConnectionState
 import com.campus.charcoal.model.ConnectionState
 import com.campus.charcoal.model.Message
@@ -104,6 +106,7 @@ fun ChatScreen(
     onComposerTextChange: (String) -> Unit,
     onSend: () -> Unit,
     onSendImage: (Uri) -> Unit = {},
+    onSendAudio: (String, Long) -> Unit = { _, _ -> },
     onStartReply: (Message) -> Unit = {},
     onClearReply: () -> Unit = {},
     onToggleReaction: (String, String) -> Unit = { _, _ -> },
@@ -112,7 +115,8 @@ fun ChatScreen(
     onReconnectPeer: () -> Unit = {},
     onDisconnectPeer: () -> Unit = {},
     onToggleEmojiBar: () -> Unit,
-    onNetworkStatusClick: () -> Unit
+    onNetworkStatusClick: () -> Unit,
+    onOpenGroupDetails: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val listState = rememberLazyListState()
@@ -127,6 +131,29 @@ fun ChatScreen(
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     var capturedPreviewUri by remember { mutableStateOf<Uri?>(null) }
+
+    // Hold-to-record audio state
+    val audioRecorder = remember(context) { AudioRecorderHelper(context) }
+    var isRecording by remember { mutableStateOf(false) }
+    var recordingElapsedMs by remember { mutableStateOf(0L) }
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            scope.launch {
+                snackbarHostState.showSnackbar("Microphone permission is required for voice messages.")
+            }
+        }
+    }
+    LaunchedEffect(isRecording) {
+        if (isRecording) {
+            recordingElapsedMs = 0L
+            while (isRecording) {
+                delay(200L)
+                recordingElapsedMs += 200L
+            }
+        }
+    }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -232,7 +259,10 @@ fun ChatScreen(
                         modifier = Modifier
                             .weight(1f)
                             .clickable {
-                                if (uiState.isLiveConversation) {
+                                val groupId = uiState.conversation.groupId
+                                if (uiState.conversation.isGroup && groupId != null) {
+                                    onOpenGroupDetails(groupId)
+                                } else if (uiState.isLiveConversation) {
                                     showPeerSheet = true
                                 } else {
                                     onNetworkStatusClick()
@@ -265,7 +295,9 @@ fun ChatScreen(
                             ) {
                                 ConnectionDot(state = contact.connectionState, size = 6.dp)
                                 Text(
-                                    text = if (uiState.isLiveConversation) {
+                                    text = if (uiState.conversation.isGroup) {
+                                        "${uiState.conversation.memberCount} members · Tap for group details"
+                                    } else if (uiState.isLiveConversation) {
                                         val isThisPeerConnected = uiState.transportStatus.connectedPeer?.address == contact.handle &&
                                             uiState.transportStatus.state == PeerConnectionState.CONNECTED
                                         val isConnecting = uiState.transportStatus.state == PeerConnectionState.CONNECTING
@@ -429,7 +461,42 @@ fun ChatScreen(
                 replyTarget = uiState.replyTarget,
                 onClearReply = onClearReply,
                 emojiBarVisible = uiState.emojiBarVisible,
-                onToggleEmojiBar = onToggleEmojiBar
+                onToggleEmojiBar = onToggleEmojiBar,
+                isRecording = isRecording,
+                recordingElapsedMs = recordingElapsedMs,
+                showMicButton = uiState.isLiveConversation,
+                onStartRecording = {
+                    val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+                    if (!hasMic) {
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        return@ChatComposer
+                    }
+                    if (audioRecorder.startRecording()) {
+                        isRecording = true
+                    } else {
+                        scope.launch {
+                            snackbarHostState.showSnackbar("Could not start audio recording.")
+                        }
+                    }
+                },
+                onStopRecordingAndSend = {
+                    if (!isRecording) return@ChatComposer
+                    isRecording = false
+                    val recorded = audioRecorder.stopRecording()
+                    if (recorded != null) {
+                        onSendAudio(recorded.localPath, recorded.durationMs)
+                    } else {
+                        scope.launch {
+                            snackbarHostState.showSnackbar("Hold longer to record a voice message.")
+                        }
+                    }
+                },
+                onCancelRecording = {
+                    isRecording = false
+                    recordingElapsedMs = 0L
+                    audioRecorder.cancelRecording()
+                }
             )
         }
     }

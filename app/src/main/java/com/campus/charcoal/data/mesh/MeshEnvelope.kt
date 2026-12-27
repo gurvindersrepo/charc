@@ -9,7 +9,9 @@ enum class MeshPayloadType {
     IMAGE_META,
     REACTION,
     END_TO_END_ACK,
-    NODE_ANNOUNCE
+    NODE_ANNOUNCE,
+    GROUP_SYNC,
+    GROUP_MESSAGE
 }
 
 /**

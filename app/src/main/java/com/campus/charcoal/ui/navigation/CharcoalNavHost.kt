@@ -7,17 +7,23 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.launch
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.campus.charcoal.AppContainer
+import com.campus.charcoal.data.group.GroupMember
+import com.campus.charcoal.data.group.GroupProtocol
 import com.campus.charcoal.ui.screens.ChatScreen
 import com.campus.charcoal.ui.screens.ConnectionStatusScreen
 import com.campus.charcoal.ui.screens.ConversationsScreen
+import com.campus.charcoal.ui.screens.CreateGroupScreen
+import com.campus.charcoal.ui.screens.GroupDetailsScreen
 import com.campus.charcoal.ui.screens.NearbyScreen
 import com.campus.charcoal.ui.screens.NewConversationScreen
 import com.campus.charcoal.ui.screens.OnboardingScreen
@@ -147,6 +153,7 @@ fun CharcoalNavHost(
                 },
                 onTogglePin = viewModel::togglePin,
                 onDeleteConversation = viewModel::deleteConversation,
+                onDeleteConversations = viewModel::deleteConversations,
                 onSearchClick = {
                     navController.navigate(Routes.SEARCH)
                 },
@@ -158,6 +165,9 @@ fun CharcoalNavHost(
                 },
                 onNearbyClick = {
                     navController.navigate(Routes.NEARBY)
+                },
+                onCreateGroupClick = {
+                    navController.navigate(Routes.CREATE_GROUP)
                 },
                 onSettingsClick = {
                     navController.navigate(Routes.SETTINGS)
@@ -189,6 +199,7 @@ fun CharcoalNavHost(
                 onComposerTextChange = viewModel::onComposerTextChange,
                 onSend = viewModel::sendMessage,
                 onSendImage = viewModel::sendImage,
+                onSendAudio = viewModel::sendAudio,
                 onStartReply = viewModel::startReply,
                 onClearReply = viewModel::clearReply,
                 onToggleReaction = viewModel::toggleReaction,
@@ -199,7 +210,87 @@ fun CharcoalNavHost(
                 onToggleEmojiBar = viewModel::toggleEmojiBar,
                 onNetworkStatusClick = {
                     navController.navigate(Routes.CONNECTION_STATUS)
+                },
+                onOpenGroupDetails = { groupId ->
+                    navController.navigate(Routes.groupDetails(groupId))
                 }
+            )
+        }
+
+        composable(Routes.CREATE_GROUP) {
+            val scope = rememberCoroutineScope()
+            val topologyStatus by container.peerTopologyTracker.status.collectAsStateWithLifecycle()
+            val localNodeId = container.preferencesRepository.localNodeId.value
+            val availablePeers = topologyStatus.knownPeers
+                .filter { it.nodeId != localNodeId && it.nodeId.startsWith("node-") }
+                .map { peer ->
+                    GroupMember(peerId = peer.nodeId, displayName = peer.displayName)
+                }
+                .distinctBy { it.peerId }
+
+            CreateGroupScreen(
+                availablePeers = availablePeers,
+                onCreateGroup = { name, selectedMembers ->
+                    scope.launch {
+                        val created = container.hybridMessengerRepository.createGroup(name, selectedMembers)
+                        if (created != null) {
+                            navController.popBackStack()
+                            navController.navigate(Routes.chat(GroupProtocol.conversationIdFor(created.groupId)))
+                        }
+                    }
+                },
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(
+            route = Routes.GROUP_DETAILS,
+            arguments = listOf(navArgument("groupId") { type = NavType.StringType })
+        ) { backStackEntry ->
+            val groupId = backStackEntry.arguments?.getString("groupId") ?: return@composable
+            val scope = rememberCoroutineScope()
+            val group by container.hybridMessengerRepository.observeGroup(groupId)
+                .collectAsStateWithLifecycle(initialValue = null)
+            val topologyStatus by container.peerTopologyTracker.status.collectAsStateWithLifecycle()
+            val localNodeId = container.preferencesRepository.localNodeId.value
+            val existingIds = group?.members?.map { it.peerId }?.toSet().orEmpty()
+            val availableToAdd = topologyStatus.knownPeers
+                .filter { it.nodeId != localNodeId && it.nodeId.startsWith("node-") && it.nodeId !in existingIds }
+                .map { GroupMember(peerId = it.nodeId, displayName = it.displayName) }
+                .distinctBy { it.peerId }
+
+            GroupDetailsScreen(
+                group = group,
+                localNodeId = localNodeId,
+                availablePeersToAdd = availableToAdd,
+                onAddMembers = { members ->
+                    scope.launch {
+                        container.hybridMessengerRepository.addMembersToGroup(groupId, members)
+                    }
+                },
+                onRemoveMember = { peerId ->
+                    scope.launch {
+                        container.hybridMessengerRepository.removeMemberFromGroup(groupId, peerId)
+                    }
+                },
+                onRenameGroup = { newName ->
+                    scope.launch {
+                        container.hybridMessengerRepository.renameGroup(groupId, newName)
+                    }
+                },
+                onLeaveGroup = {
+                    scope.launch {
+                        container.hybridMessengerRepository.leaveGroup(groupId)
+                        navController.popBackStack(Routes.CONVERSATIONS, inclusive = false)
+                    }
+                },
+                onDeleteGroup = {
+                    scope.launch {
+                        container.hybridMessengerRepository.deleteGroupLocally(groupId)
+                        navController.popBackStack(Routes.CONVERSATIONS, inclusive = false)
+                    }
+                },
+                onBack = { navController.popBackStack() }
             )
         }
 

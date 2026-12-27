@@ -39,7 +39,7 @@ class ChatViewModel(
     private val composerText = MutableStateFlow("")
     private val emojiBarVisible = MutableStateFlow(false)
     private val replyTarget = MutableStateFlow<ReplyPreview?>(null)
-    private val isLive = conversationId.startsWith("conv-peer-")
+    private val isLive = conversationId.startsWith("conv-peer-") || conversationId.startsWith("conv-group-")
 
     private val transportStatusFlow = transport?.observeConnectionState() ?: emptyFlow()
 
@@ -99,7 +99,11 @@ class ChatViewModel(
         replyTarget.value = ReplyPreview(
             messageId = message.id,
             senderName = if (message.isFromMe) "You" else peerName,
-            snippet = if (message.isImage) "Photo" else message.text.take(90),
+            snippet = when {
+                message.isImage -> "Photo"
+                message.isAudio -> "Voice message"
+                else -> message.text.take(90)
+            },
             isImage = message.isImage
         )
     }
@@ -115,6 +119,11 @@ class ChatViewModel(
         composerText.value = ""
         replyTarget.value = null
         emojiBarVisible.value = false
+    }
+
+    fun sendAudio(localPath: String, durationMs: Long) {
+        messengerRepository.sendAudio(conversationId, localPath, durationMs, replyTarget.value)
+        replyTarget.value = null
     }
 
     fun sendImage(uri: Uri) {

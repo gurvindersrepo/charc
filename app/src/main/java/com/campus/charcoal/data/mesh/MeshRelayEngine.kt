@@ -556,7 +556,14 @@ class MeshRelayEngine(
             }
         }
 
-        val status = if (forwardedTo.isNotEmpty()) MeshRelayRecordStatus.FORWARDED else MeshRelayRecordStatus.QUEUED
+        // Keep QUEUED when we only flooded to intermediate relays (destination itself not yet reached),
+        // so store-and-forward still flushes to the destination if it connects to this relay later.
+        val reachedDestDirectly = nextEnvelope.destinationPeerId in forwardedTo
+        val status = if (reachedDestDirectly) {
+            MeshRelayRecordStatus.FORWARDED
+        } else {
+            MeshRelayRecordStatus.QUEUED
+        }
         store.upsertRecord(
             MeshRelayRecord(
                 messageId = nextEnvelope.messageId,

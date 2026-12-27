@@ -34,6 +34,13 @@ interface OfflineTransport {
         onLocalSent: suspend (String) -> Unit = {}
     ): SendResult = SendResult.Failed(image.id, "Image transfer not supported by this transport")
 
+    suspend fun sendMediaToPeer(
+        peerNodeIdOrAddress: String,
+        image: TransportImageMessage,
+        onProgress: (TransferProgress) -> Unit = {},
+        onLocalSent: suspend (String) -> Unit = {}
+    ): SendResult = sendImage(image, onProgress, onLocalSent)
+
     suspend fun sendReaction(reaction: TransportReaction): Boolean = false
     fun announceLocalAvatar() {}
     fun cancelTransfer(messageId: String) {}

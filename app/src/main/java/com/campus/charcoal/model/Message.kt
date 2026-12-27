@@ -2,7 +2,8 @@ package com.campus.charcoal.model
 
 enum class MessageType {
     TEXT,
-    IMAGE
+    IMAGE,
+    AUDIO
 }
 
 data class Message(
@@ -25,8 +26,11 @@ data class Message(
     val replyToSenderName: String? = null,
     val replyToPreviewText: String? = null,
     val replyToIsImage: Boolean = false,
-    val reactions: List<MessageReaction> = emptyList()
+    val reactions: List<MessageReaction> = emptyList(),
+    val senderDisplayName: String? = null,
+    val audioDurationMs: Long? = null
 ) {
     val isImage: Boolean get() = messageType == MessageType.IMAGE
+    val isAudio: Boolean get() = messageType == MessageType.AUDIO
     val hasReply: Boolean get() = !replyToMessageId.isNullOrBlank()
 }

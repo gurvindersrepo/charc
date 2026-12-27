@@ -26,5 +26,7 @@ data class MessageEntity(
     val replyToMessageId: String? = null,
     val replyToSenderName: String? = null,
     val replyToPreviewText: String? = null,
-    val replyToIsImage: Boolean = false
+    val replyToIsImage: Boolean = false,
+    val senderDisplayName: String? = null,
+    val audioDurationMs: Long? = null
 )

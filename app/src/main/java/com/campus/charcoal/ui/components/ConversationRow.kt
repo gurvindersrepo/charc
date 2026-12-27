@@ -16,7 +16,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Group
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.outlined.Circle
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -40,7 +43,9 @@ fun ConversationRow(
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
     compact: Boolean = false,
-    showDivider: Boolean = true
+    showDivider: Boolean = true,
+    selectionMode: Boolean = false,
+    isSelected: Boolean = false
 ) {
     val verticalPadding = if (compact) 10.dp else 13.dp
     val avatarSize = if (compact) 40.dp else Spacing.AvatarMedium
@@ -49,6 +54,10 @@ fun ConversationRow(
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .background(
+                if (isSelected) CharcoalTheme.colors.accent.copy(alpha = 0.12f)
+                else MaterialTheme.colorScheme.background
+            )
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick
@@ -60,6 +69,15 @@ fun ConversationRow(
                 .padding(horizontal = Spacing.ScreenHorizontal, vertical = verticalPadding),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (selectionMode) {
+                Icon(
+                    imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Outlined.Circle,
+                    contentDescription = if (isSelected) "Selected" else "Not selected",
+                    tint = if (isSelected) CharcoalTheme.colors.accent else CharcoalTheme.colors.textMuted,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+            }
             ContactAvatar(
                 initials = conversation.contact.initials,
                 colorIndex = conversation.contact.avatarColorIndex,
@@ -80,6 +98,15 @@ fun ConversationRow(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.weight(1f, fill = false)
                     ) {
+                        if (conversation.isGroup) {
+                            Icon(
+                                imageVector = Icons.Outlined.Group,
+                                contentDescription = "Group chat",
+                                tint = CharcoalTheme.colors.accent,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                        }
                         Text(
                             text = conversation.contact.displayName,
                             style = MaterialTheme.typography.titleMedium.copy(

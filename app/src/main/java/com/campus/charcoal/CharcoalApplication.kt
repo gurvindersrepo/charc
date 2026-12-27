@@ -1,6 +1,8 @@
 package com.campus.charcoal
 
 import android.app.Application
+import com.campus.charcoal.data.group.GroupMessagePayload
+import com.campus.charcoal.data.group.GroupSyncPayload
 import com.campus.charcoal.data.local.CharcoalDatabase
 import com.campus.charcoal.data.mesh.MeshForwardingSink
 import com.campus.charcoal.data.mesh.MeshPayloadType
@@ -94,6 +96,16 @@ class AppContainer(application: Application) {
                             eventId = envelope.messageId
                         )
                     )
+                }
+                MeshPayloadType.GROUP_SYNC -> {
+                    val sync = GroupSyncPayload.fromJsonString(envelope.payloadJson)
+                        ?: return@MeshRelayEngine IncomingPersistResult.FAILED
+                    hybridMessengerRepository.applyIncomingGroupSync(sync, envelope.originPeerId)
+                }
+                MeshPayloadType.GROUP_MESSAGE -> {
+                    val msg = GroupMessagePayload.fromJsonString(envelope.payloadJson)
+                        ?: return@MeshRelayEngine IncomingPersistResult.FAILED
+                    hybridMessengerRepository.applyIncomingGroupMessage(msg)
                 }
                 else -> IncomingPersistResult.PERSISTED
             }

@@ -24,6 +24,10 @@ interface MessengerRepository {
     fun retryMessage(conversationId: String, messageId: String) {}
     fun togglePinConversation(conversationId: String) {}
     fun deleteConversation(conversationId: String) {}
+    fun deleteConversations(conversationIds: Set<String>) {
+        conversationIds.forEach { deleteConversation(it) }
+    }
+    fun sendAudio(conversationId: String, localPath: String, durationMs: Long, replyTo: ReplyPreview? = null) {}
     fun markConversationRead(conversationId: String)
     suspend fun startOrGetConversation(contactId: String): Conversation
     fun clearAllConversations()

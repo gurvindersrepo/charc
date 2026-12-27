@@ -146,6 +146,8 @@ class BluetoothRfcommTransport(
         val replyToSenderName: String? = null,
         val replyToPreviewText: String? = null,
         val replyToIsImage: Boolean = false,
+        val groupId: String? = null,
+        val durationMs: Long? = null,
         var receivedChunks: Int = 0,
         var receivedBytes: Long = 0L,
         var lastChunkIndex: Int = -1
@@ -995,7 +997,9 @@ class BluetoothRfcommTransport(
                     replyToMessageId = json.optString("replyToId").takeIf { it.isNotBlank() },
                     replyToSenderName = json.optString("replyToSender").takeIf { it.isNotBlank() },
                     replyToPreviewText = json.optString("replyToPreview").takeIf { it.isNotBlank() },
-                    replyToIsImage = json.optBoolean("replyToIsImage", false)
+                    replyToIsImage = json.optBoolean("replyToIsImage", false),
+                    groupId = json.optString("groupId").takeIf { it.isNotBlank() },
+                    durationMs = if (json.has("durationMs")) json.optLong("durationMs") else null
                 )
                 if (purpose == PURPOSE_CHAT) {
                     updateProgress(id, 0L, totalBytes)
@@ -1049,7 +1053,9 @@ class BluetoothRfcommTransport(
                     replyToMessageId = transfer.replyToMessageId,
                     replyToSenderName = transfer.replyToSenderName,
                     replyToPreviewText = transfer.replyToPreviewText,
-                    replyToIsImage = transfer.replyToIsImage
+                    replyToIsImage = transfer.replyToIsImage,
+                    groupId = transfer.groupId,
+                    durationMs = transfer.durationMs
                 )
 
                 val handler = incomingImageHandler
@@ -1190,6 +1196,24 @@ class BluetoothRfcommTransport(
         )
     }
 
+    override suspend fun sendMediaToPeer(
+        peerNodeIdOrAddress: String,
+        image: TransportImageMessage,
+        onProgress: (TransferProgress) -> Unit,
+        onLocalSent: suspend (String) -> Unit
+    ): SendResult {
+        val session = resolveSession(peerNodeIdOrAddress)
+            ?: return SendResult.Failed(image.id, "Group member not directly connected")
+        return streamBinaryImageToSession(
+            session = session,
+            image = image,
+            purpose = PURPOSE_CHAT,
+            awaitAck = true,
+            onProgress = onProgress,
+            onLocalSent = onLocalSent
+        )
+    }
+
     private suspend fun streamBinaryImageToSession(
         session: PeerSession,
         image: TransportImageMessage,
@@ -1239,6 +1263,12 @@ class BluetoothRfcommTransport(
                     put("replyToSender", image.replyToSenderName.orEmpty())
                     put("replyToPreview", image.replyToPreviewText.orEmpty())
                     put("replyToIsImage", image.replyToIsImage)
+                }
+                if (!image.groupId.isNullOrBlank()) {
+                    put("groupId", image.groupId)
+                }
+                if (image.durationMs != null && image.durationMs > 0L) {
+                    put("durationMs", image.durationMs)
                 }
             }
             .toString()
