@@ -174,22 +174,23 @@ class MeshRelayEngine(
         }
 
         val now = clock()
-        markSeen(envelope.messageId)
 
         // 4. Broadcast node announcement (topology gossip — TTL-bounded, never stored as chat)
         if (envelope.payloadType == MeshPayloadType.NODE_ANNOUNCE &&
             envelope.destinationPeerId == BROADCAST_DESTINATION
         ) {
+            markSeen(envelope.messageId)
             processNodeAnnouncement(envelope, fromPeerNodeId, now)
-            return forwardEnvelope(envelope, fromPeerNodeId, now)
+            return forwardEnvelope(envelope, fromPeerNodeId, now, persistRecord = false)
         }
 
-        // 5. Local destination delivery
+        // 5. Local destination delivery (markSeen only after confirmed persistence — BUG-001)
         if (envelope.destinationPeerId == localNodeId) {
             return handleLocalDelivery(envelope, fromPeerNodeId, now)
         }
 
         // 6. Relay forwarding for another destination
+        markSeen(envelope.messageId)
         return forwardEnvelope(envelope, fromPeerNodeId, now)
     }
 
@@ -364,7 +365,14 @@ class MeshRelayEngine(
 
             val sent = sink.sendEnvelopeToPeer(connectedPeerNodeId, envelope)
             if (sent) {
-                store.updateStatus(record.messageId, MeshRelayRecordStatus.FORWARDED, clock(), incrementAttempt = true)
+                // Only mark FORWARDED when handed directly to the destination; keep QUEUED
+                // when forwarded to an intermediate relay so it still flushes to destination later.
+                val nextStatus = if (isDirectDest) {
+                    MeshRelayRecordStatus.FORWARDED
+                } else {
+                    MeshRelayRecordStatus.QUEUED
+                }
+                store.updateStatus(record.messageId, nextStatus, clock(), incrementAttempt = true)
                 forwardedCount += 1
             } else {
                 store.updateStatus(record.messageId, MeshRelayRecordStatus.QUEUED, clock(), incrementAttempt = true)
@@ -401,6 +409,7 @@ class MeshRelayEngine(
         now: Long
     ): MeshReceiveOutcome {
         if (envelope.payloadType == MeshPayloadType.END_TO_END_ACK) {
+            markSeen(envelope.messageId)
             val originalId = MeshJson.parseObject(envelope.payloadJson)?.get("ackId") as? String ?: ""
             if (originalId.isNotBlank()) {
                 store.updateStatus(originalId, MeshRelayRecordStatus.DELIVERED, now)
@@ -428,6 +437,7 @@ class MeshRelayEngine(
         val persistResult = runCatching { onDeliverLocal(envelope) }.getOrDefault(IncomingPersistResult.FAILED)
         return when (persistResult) {
             IncomingPersistResult.PERSISTED, IncomingPersistResult.DUPLICATE_EXISTS -> {
+                markSeen(envelope.messageId)
                 store.upsertRecord(
                     MeshRelayRecord(
                         messageId = envelope.messageId,
@@ -514,7 +524,8 @@ class MeshRelayEngine(
     private suspend fun forwardEnvelope(
         envelope: MeshEnvelope,
         fromPeerNodeId: String,
-        now: Long
+        now: Long,
+        persistRecord: Boolean = true
     ): MeshReceiveOutcome {
         if (!isRelayEnabled()) {
             return MeshReceiveOutcome(envelope.messageId, MeshDeliveryState.FAILED, reason = "Relay disabled on this node")
@@ -522,22 +533,24 @@ class MeshRelayEngine(
 
         val nextEnvelope = envelope.prepareForForward(relayNodeId = localNodeId, fromPeerNodeId = fromPeerNodeId)
         if (nextEnvelope.ttl < 0) {
-            store.upsertRecord(
-                MeshRelayRecord(
-                    messageId = nextEnvelope.messageId,
-                    originPeerId = nextEnvelope.originPeerId,
-                    destinationPeerId = nextEnvelope.destinationPeerId,
-                    payloadType = nextEnvelope.payloadType.name,
-                    envelopeJson = nextEnvelope.toJsonString(),
-                    status = MeshRelayRecordStatus.EXPIRED,
-                    lastSenderPeerId = fromPeerNodeId,
-                    ttl = 0,
-                    hopCount = nextEnvelope.hopCount,
-                    createdAtMillis = nextEnvelope.createdAtMillis,
-                    updatedAtMillis = now
+            if (persistRecord) {
+                store.upsertRecord(
+                    MeshRelayRecord(
+                        messageId = nextEnvelope.messageId,
+                        originPeerId = nextEnvelope.originPeerId,
+                        destinationPeerId = nextEnvelope.destinationPeerId,
+                        payloadType = nextEnvelope.payloadType.name,
+                        envelopeJson = nextEnvelope.toJsonString(),
+                        status = MeshRelayRecordStatus.EXPIRED,
+                        lastSenderPeerId = fromPeerNodeId,
+                        ttl = 0,
+                        hopCount = nextEnvelope.hopCount,
+                        createdAtMillis = nextEnvelope.createdAtMillis,
+                        updatedAtMillis = now
+                    )
                 )
-            )
-            refreshPendingCount()
+                refreshPendingCount()
+            }
             return MeshReceiveOutcome(nextEnvelope.messageId, MeshDeliveryState.EXPIRED, reason = "TTL expired")
         }
 
@@ -556,31 +569,33 @@ class MeshRelayEngine(
             }
         }
 
-        // Keep QUEUED when we only flooded to intermediate relays (destination itself not yet reached),
-        // so store-and-forward still flushes to the destination if it connects to this relay later.
-        val reachedDestDirectly = nextEnvelope.destinationPeerId in forwardedTo
-        val status = if (reachedDestDirectly) {
-            MeshRelayRecordStatus.FORWARDED
-        } else {
-            MeshRelayRecordStatus.QUEUED
-        }
-        store.upsertRecord(
-            MeshRelayRecord(
-                messageId = nextEnvelope.messageId,
-                originPeerId = nextEnvelope.originPeerId,
-                destinationPeerId = nextEnvelope.destinationPeerId,
-                payloadType = nextEnvelope.payloadType.name,
-                envelopeJson = nextEnvelope.toJsonString(),
-                status = status,
-                lastSenderPeerId = fromPeerNodeId,
-                ttl = nextEnvelope.ttl,
-                hopCount = nextEnvelope.hopCount,
-                forwardAttempts = if (forwardedTo.isNotEmpty()) 1 else 0,
-                createdAtMillis = nextEnvelope.createdAtMillis,
-                updatedAtMillis = now
+        if (persistRecord) {
+            // Keep QUEUED when we only flooded to intermediate relays (destination itself not yet reached),
+            // so store-and-forward still flushes to the destination if it connects to this relay later.
+            val reachedDestDirectly = nextEnvelope.destinationPeerId in forwardedTo
+            val status = if (reachedDestDirectly) {
+                MeshRelayRecordStatus.FORWARDED
+            } else {
+                MeshRelayRecordStatus.QUEUED
+            }
+            store.upsertRecord(
+                MeshRelayRecord(
+                    messageId = nextEnvelope.messageId,
+                    originPeerId = nextEnvelope.originPeerId,
+                    destinationPeerId = nextEnvelope.destinationPeerId,
+                    payloadType = nextEnvelope.payloadType.name,
+                    envelopeJson = nextEnvelope.toJsonString(),
+                    status = status,
+                    lastSenderPeerId = fromPeerNodeId,
+                    ttl = nextEnvelope.ttl,
+                    hopCount = nextEnvelope.hopCount,
+                    forwardAttempts = if (forwardedTo.isNotEmpty()) 1 else 0,
+                    createdAtMillis = nextEnvelope.createdAtMillis,
+                    updatedAtMillis = now
+                )
             )
-        )
-        refreshPendingCount()
+            refreshPendingCount()
+        }
 
         return if (forwardedTo.isNotEmpty()) {
             MeshReceiveOutcome(nextEnvelope.messageId, MeshDeliveryState.FORWARDED_TO_RELAY, forwardedTo)

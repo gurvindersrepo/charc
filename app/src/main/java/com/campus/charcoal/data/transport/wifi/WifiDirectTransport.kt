@@ -461,7 +461,14 @@ class WifiDirectTransport(
                     read = input.read(buffer)
                 }
             }
-            sendJson(session, JSONObject().put("type", JSON_TYPE_IMG_COMPLETE).put("id", image.id).toString())
+            val completeSent = sendJson(
+                session,
+                JSONObject().put("type", JSON_TYPE_IMG_COMPLETE).put("id", image.id).toString()
+            )
+            if (!completeSent) {
+                pendingAcks.remove(image.id)
+                return@withContext SendResult.Failed(image.id, "Wi-Fi Direct write failed finalizing transfer")
+            }
             onLocalSent(image.id)
             val acked = withTimeoutOrNull(MEDIA_ACK_TIMEOUT_MS) { ackDeferred.await() } == true
             pendingAcks.remove(image.id)
@@ -681,11 +688,13 @@ class WifiDirectTransport(
             }
 
             JSON_TYPE_IMG_START -> {
+                if (!session.handshakeCompleted) return
                 val id = json.optString("id").takeIf { it.isNotBlank() } ?: return
                 val totalBytes = json.optLong("totalBytes", -1L)
                 val totalChunks = json.optInt("totalChunks", -1)
                 val sha256 = json.optString("sha256").takeIf { it.isNotBlank() } ?: return
                 if (totalBytes <= 0L || totalBytes > MAX_MEDIA_BYTES || totalChunks <= 0) return
+                abortIncomingTransfer(id)
                 val temp = imageStorage.tempFileFor(id)
                 val stream = runCatching { FileOutputStream(temp, false) }.getOrNull() ?: return
                 incomingTransfers[id] = IncomingMediaTransfer(
@@ -706,6 +715,7 @@ class WifiDirectTransport(
             }
 
             JSON_TYPE_IMG_COMPLETE -> {
+                if (!session.handshakeCompleted) return
                 val id = json.optString("id").takeIf { it.isNotBlank() } ?: return
                 val transfer = incomingTransfers.remove(id) ?: return
                 runCatching {
@@ -738,6 +748,12 @@ class WifiDirectTransport(
                 if (res == IncomingPersistResult.PERSISTED || res == IncomingPersistResult.DUPLICATE_EXISTS) {
                     sendJson(session, JSONObject().put("type", JSON_TYPE_ACK).put("id", id).toString())
                 }
+            }
+
+            JSON_TYPE_IMG_CANCEL -> {
+                if (!session.handshakeCompleted) return
+                val id = json.optString("id").takeIf { it.isNotBlank() } ?: return
+                abortIncomingTransfer(id)
             }
         }
     }
@@ -774,22 +790,48 @@ class WifiDirectTransport(
             }
         }
 
+    private fun abortIncomingTransfer(id: String) {
+        val transfer = incomingTransfers.remove(id) ?: return
+        runCatching { transfer.outputStream.close() }
+        imageStorage.deleteTempFile(id)
+    }
+
     private fun closeSession(session: TcpSession, message: String?) {
         allSessions.remove(session)
         if (session.nodeId.isNotBlank() && sessionsByNodeId[session.nodeId] === session) {
             sessionsByNodeId.remove(session.nodeId)
+            val peerTransferIds = incomingTransfers.values
+                .filter { it.senderId == session.nodeId }
+                .map { it.id }
+            peerTransferIds.forEach { abortIncomingTransfer(it) }
             onPeerDisconnectedHandler?.invoke(session.nodeId)
         }
         session.handshakeJob?.cancel()
         session.readerJob?.cancel()
         runCatching { session.socket.close() }
-        if (sessionsByNodeId.isEmpty() && message != null) {
+        val remaining = sessionsByNodeId.values.firstOrNull { it.handshakeCompleted }
+        if (remaining == null && message != null) {
             _status.update {
                 it.copy(
                     state = PeerConnectionState.DISCONNECTED,
                     connectedPeer = null,
                     connectedNodeId = null,
                     statusMessage = message
+                )
+            }
+        } else if (remaining != null) {
+            val remainingPeer = WifiDirectPeer(
+                deviceAddress = remaining.socket.inetAddress?.hostAddress.orEmpty(),
+                deviceName = remaining.displayName,
+                status = PeerConnectionState.CONNECTED,
+                verifiedNodeId = remaining.nodeId
+            )
+            _status.update {
+                it.copy(
+                    state = PeerConnectionState.CONNECTED,
+                    connectedPeer = remainingPeer,
+                    connectedNodeId = remaining.nodeId,
+                    statusMessage = "Connected via Wi-Fi Direct to ${remaining.displayName}"
                 )
             }
         }
@@ -839,5 +881,6 @@ class WifiDirectTransport(
         private const val JSON_TYPE_ACK = "ack"
         private const val JSON_TYPE_IMG_START = "img_start"
         private const val JSON_TYPE_IMG_COMPLETE = "img_complete"
+        private const val JSON_TYPE_IMG_CANCEL = "img_cancel"
     }
 }

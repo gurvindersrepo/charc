@@ -879,6 +879,7 @@ class BluetoothRfcommTransport(
             }
 
             JSON_TYPE_MESSAGE -> {
+                if (!session.handshakeCompleted) return
                 val id = json.optString("id").takeIf { it.isNotBlank() } ?: return
                 val text = json.optString("text")
                 if (text.isBlank()) return
@@ -917,6 +918,7 @@ class BluetoothRfcommTransport(
             }
 
             JSON_TYPE_REACTION -> {
+                if (!session.handshakeCompleted) return
                 val messageId = json.optString("messageId").takeIf { it.isNotBlank() } ?: return
                 val emoji = json.optString("emoji")
                 val eventId = json.optString("eventId")
@@ -942,6 +944,7 @@ class BluetoothRfcommTransport(
             }
 
             JSON_TYPE_AVATAR_META -> {
+                if (!session.handshakeCompleted) return
                 val sha256 = json.optString("sha256").takeIf { it.isNotBlank() } ?: return
                 val meta = TransportAvatarMeta(
                     peerId = peer.address,
@@ -956,6 +959,7 @@ class BluetoothRfcommTransport(
             }
 
             JSON_TYPE_AVATAR_REQUEST -> {
+                if (!session.handshakeCompleted) return
                 val localAvatar = localAvatarProvider?.invoke() ?: return
                 scope.launch {
                     streamBinaryImageToSession(
@@ -970,6 +974,7 @@ class BluetoothRfcommTransport(
             }
 
             JSON_TYPE_IMG_START -> {
+                if (!session.handshakeCompleted) return
                 val id = json.optString("id").takeIf { it.isNotBlank() } ?: return
                 val purpose = json.optString("purpose").ifBlank { PURPOSE_CHAT }
                 val totalBytes = json.optLong("totalBytes", -1L)
@@ -1007,6 +1012,7 @@ class BluetoothRfcommTransport(
             }
 
             JSON_TYPE_IMG_COMPLETE -> {
+                if (!session.handshakeCompleted) return
                 val id = json.optString("id").takeIf { it.isNotBlank() } ?: return
                 val transfer = incomingTransfers.remove(id) ?: return
                 runCatching {
@@ -1076,6 +1082,7 @@ class BluetoothRfcommTransport(
             }
 
             JSON_TYPE_IMG_CANCEL -> {
+                if (!session.handshakeCompleted) return
                 val id = json.optString("id").takeIf { it.isNotBlank() } ?: return
                 abortIncomingTransfer(id)
                 clearProgress(id)

@@ -143,12 +143,8 @@ class AppContainer(application: Application) {
             if (wifiDirectTransport.isConnectedToNode(peerIdOrAddr)) {
                 wifiDirectTransport.sendMediaToPeer(peerIdOrAddr, media, onProgress, onLocalSent)
             } else {
-                val mappedNode = offlineTransport.getVerifiedAddressForNode(peerIdOrAddr)
-                if (mappedNode != null) {
-                    offlineTransport.sendMediaToPeer(peerIdOrAddr, media, onProgress, onLocalSent)
-                } else {
-                    offlineTransport.sendImage(media, onProgress, onLocalSent)
-                }
+                // Always target the specific peer (nodeId or BT address); never fall back to an arbitrary session
+                offlineTransport.sendMediaToPeer(peerIdOrAddr, media, onProgress, onLocalSent)
             }
         }
         offlineTransport.setLocalNodeIdProvider { preferencesRepository.localNodeId.value }
@@ -192,6 +188,7 @@ class AppContainer(application: Application) {
             )
             meshRelayEngine.onPeerConnected(nodeId)
             meshRelayEngine.broadcastTopologyAnnouncement()
+            hybridMessengerRepository.flushPendingOutboxForPeer(nodeId)
         }
         wifiDirectTransport.setOnPeerDisconnectedHandler { nodeId ->
             if (offlineTransport.getVerifiedAddressForNode(nodeId) == null) {
@@ -212,7 +209,8 @@ class AppContainer(application: Application) {
                 val connectedAddresses = status.connectedPeers.map { it.address }.toSet()
                 val snapshot = peerTopologyTracker.snapshot()
                 snapshot.connectedPeers.forEach { peer ->
-                    if (peer.address != null && peer.address !in connectedAddresses) {
+                    val addr = peer.address ?: return@forEach
+                    if (!addr.startsWith("wifi:") && addr !in connectedAddresses) {
                         peerTopologyTracker.onDirectPeerDisconnected(peer.nodeId)
                     }
                 }

@@ -63,6 +63,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -778,30 +779,48 @@ class HybridMessengerRepository(
 
         scope.launch {
             transport.observeConnectionState().collect { status ->
-                val connected = status.connectedPeer
-                if (connected != null && status.state == PeerConnectionState.CONNECTED) {
-                    runCatching {
-                        val convId = liveConversationIdFor(connected.address)
-                        // Respect deletion tombstones on passive reconnect events!
-                        if (!deletedConversationDao.isDeleted(convId)) {
-                            ensureLivePeerConversation(connected, ConnectionState.DIRECT, allowResurrect = false)
-                            _reconnectedFailedCount.value = messageDao.countOutgoingByStatus(
-                                conversationId = convId,
-                                statuses = listOf(MessageStatus.FAILED.name, MessageStatus.PENDING.name)
-                            )
-                            // Safely retry queued TEXT, IMAGE, and REACTION events for this exact peer
-                            flushPendingOutboxForPeer(connected.address)
-                        } else {
-                            _reconnectedFailedCount.value = 0
+                val connectedPeers = status.connectedPeers
+                if (connectedPeers.isNotEmpty() && status.state == PeerConnectionState.CONNECTED) {
+                    var totalPending = 0
+                    for (connected in connectedPeers) {
+                        runCatching {
+                            val canonicalKey = resolveCanonicalPeerKey(connected.address)
+                            val convId = liveConversationIdFor(canonicalKey)
+                            // Respect deletion tombstones on passive reconnect events!
+                            if (!deletedConversationDao.isDeleted(convId)) {
+                                ensureLivePeerConversation(
+                                    connected.copy(id = canonicalKey, address = canonicalKey),
+                                    ConnectionState.DIRECT,
+                                    allowResurrect = false
+                                )
+                                totalPending += messageDao.countOutgoingByStatus(
+                                    conversationId = convId,
+                                    statuses = listOf(MessageStatus.FAILED.name, MessageStatus.PENDING.name)
+                                )
+                                // Safely retry queued TEXT, IMAGE, AUDIO, and REACTION events for this peer
+                                flushPendingOutboxForPeer(connected.address)
+                            }
                         }
                     }
+                    _reconnectedFailedCount.value = totalPending
                 } else {
                     _reconnectedFailedCount.value = 0
                     runCatching {
-                        contactDao.markAllConnectionState(
-                            state = ConnectionState.OFFLINE.name,
-                            lastSeen = "Disconnected"
-                        )
+                        val allContacts = contactDao.observeAll().first()
+                        for (c in allContacts) {
+                            val isGroup = c.handle.startsWith(GroupProtocol.GROUP_ID_PREFIX)
+                            val isWifi = isWifiPeerConnected(c.handle) ||
+                                (resolveNodeIdForPeer(c.handle)?.let { isWifiPeerConnected(it) } == true)
+                            if (!isGroup && !isWifi && c.connectionState == ConnectionState.DIRECT.name) {
+                                contactDao.upsert(
+                                    c.copy(
+                                        connectionState = ConnectionState.OFFLINE.name,
+                                        lastSeenLabel = "Disconnected",
+                                        hopCount = 0
+                                    )
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1035,7 +1054,6 @@ class HybridMessengerRepository(
                     persistGroupAndConversation(stub, "Voice message", incoming.timestampMillis)
                 }
             } else {
-                val canonicalSenderKey = resolveCanonicalPeerKey(incoming.senderId)
                 val peer = DiscoveredPeer(
                     id = canonicalSenderKey,
                     name = incoming.senderName.ifBlank { "Bluetooth peer" },
@@ -1121,7 +1139,8 @@ class HybridMessengerRepository(
             return IncomingPersistResult.FAILED
         }
         return try {
-            val conversationId = liveConversationIdFor(reaction.senderId)
+            val canonicalSenderKey = resolveCanonicalPeerKey(reaction.senderId)
+            val conversationId = liveConversationIdFor(canonicalSenderKey)
             if (deletedConversationDao.isDeleted(conversationId)) {
                 return IncomingPersistResult.DUPLICATE_EXISTS
             }
@@ -1158,10 +1177,14 @@ class HybridMessengerRepository(
     }
 
     internal suspend fun flushPendingOutboxForPeer(peerId: String) {
-        val pending = outboxDao.getRetryableForPeer(
-            peerId = peerId,
-            statuses = listOf(OUTBOX_QUEUED, OUTBOX_FAILED)
-        )
+        val statuses = listOf(OUTBOX_QUEUED, OUTBOX_FAILED)
+        val aliases = linkedSetOf(peerId)
+        resolveNodeIdForPeer(peerId)?.let { aliases.add(it) }
+        resolveBtAddressForNode(peerId)?.let { aliases.add(it) }
+        val pending = aliases
+            .flatMap { alias -> outboxDao.getRetryableForPeer(peerId = alias, statuses = statuses) }
+            .distinctBy { it.eventId }
+            .sortedBy { it.createdAtMillis }
         val localName = preferencesRepository.userProfile.value.displayName
             .ifBlank { "Charcoal peer" }
 
@@ -1601,7 +1624,7 @@ class HybridMessengerRepository(
                 errorReason = null
             )
 
-            if (existing.messageType == MessageType.IMAGE.name) {
+            if (existing.messageType == MessageType.IMAGE.name || existing.messageType == MessageType.AUDIO.name) {
                 transmitPersistedImage(conversationId, existing, localName)
             } else {
                 transmitPersistedMessage(conversationId, existing, localName)

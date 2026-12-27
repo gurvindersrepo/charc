@@ -54,7 +54,9 @@ fun CharcoalNavHost(
     val settings by appViewModel.settings.collectAsStateWithLifecycle()
 
     LaunchedEffect(deepLinkConversationId) {
-        if (!deepLinkConversationId.isNullOrBlank()) {
+        // Wait until Splash finishes so the cold-start splash timer cannot override the deep link
+        val currentRoute = navController.currentBackStackEntry?.destination?.route
+        if (!deepLinkConversationId.isNullOrBlank() && currentRoute != null && currentRoute != Routes.SPLASH) {
             navController.navigate(Routes.chat(deepLinkConversationId)) {
                 launchSingleTop = true
             }
@@ -91,6 +93,12 @@ fun CharcoalNavHost(
                     val destination = if (hasCompletedOnboarding) Routes.CONVERSATIONS else Routes.ONBOARDING
                     navController.navigate(destination) {
                         popUpTo(Routes.SPLASH) { inclusive = true }
+                    }
+                    if (!deepLinkConversationId.isNullOrBlank() && hasCompletedOnboarding) {
+                        navController.navigate(Routes.chat(deepLinkConversationId)) {
+                            launchSingleTop = true
+                        }
+                        onConsumeDeepLink()
                     }
                 }
             )
