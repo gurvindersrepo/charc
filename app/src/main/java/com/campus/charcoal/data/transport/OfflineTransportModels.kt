@@ -1,5 +1,7 @@
 package com.campus.charcoal.data.transport
 
+import com.campus.charcoal.data.mesh.MeshNetworkStatus
+
 enum class PeerConnectionState(val label: String) {
     DISCONNECTED("Disconnected"),
     SEARCHING("Searching"),
@@ -89,11 +91,13 @@ sealed interface SendResult {
 data class TransportStatus(
     val state: PeerConnectionState = PeerConnectionState.DISCONNECTED,
     val connectedPeer: DiscoveredPeer? = null,
+    val connectedPeers: List<DiscoveredPeer> = emptyList(),
     val discoveredPeers: List<DiscoveredPeer> = emptyList(),
     val isDiscovering: Boolean = false,
     val isListening: Boolean = false,
     val bluetoothEnabled: Boolean = false,
     val bluetoothSupported: Boolean = true,
     val localDeviceName: String = "This phone",
-    val statusMessage: String? = null
+    val statusMessage: String? = null,
+    val meshNetworkStatus: MeshNetworkStatus = MeshNetworkStatus()
 )

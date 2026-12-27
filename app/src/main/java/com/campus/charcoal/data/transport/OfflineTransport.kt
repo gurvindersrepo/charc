@@ -1,5 +1,6 @@
 package com.campus.charcoal.data.transport
 
+import com.campus.charcoal.data.mesh.MeshEnvelope
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -37,6 +38,12 @@ interface OfflineTransport {
     fun announceLocalAvatar() {}
     fun cancelTransfer(messageId: String) {}
     fun disconnect()
+    fun disconnectPeer(peerId: String) { disconnect() }
+    fun setLocalNodeIdProvider(provider: () -> String) {}
+    fun setRelayEnabledProvider(provider: () -> Boolean) {}
+    fun setIncomingMeshEnvelopeHandler(handler: suspend (envelope: MeshEnvelope, fromPeerNodeId: String) -> Unit) {}
+    fun setOnPeerVerifiedHandler(handler: suspend (nodeId: String, address: String, displayName: String, relayCapable: Boolean) -> Unit) {}
+    suspend fun sendEnvelopeToPeer(peerNodeId: String, envelope: MeshEnvelope): Boolean = false
     fun observeConnectionState(): Flow<TransportStatus>
     fun observeIncomingMessages(): Flow<TransportMessage>
     fun observeTransferProgress(): Flow<Map<String, TransferProgress>>

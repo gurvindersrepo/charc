@@ -9,12 +9,14 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import com.campus.charcoal.data.local.dao.ContactDao
 import com.campus.charcoal.data.local.dao.ConversationDao
 import com.campus.charcoal.data.local.dao.DeletedConversationDao
+import com.campus.charcoal.data.local.dao.MeshRelayDao
 import com.campus.charcoal.data.local.dao.MessageDao
 import com.campus.charcoal.data.local.dao.OutboxDao
 import com.campus.charcoal.data.local.dao.ReactionDao
 import com.campus.charcoal.data.local.entity.ContactEntity
 import com.campus.charcoal.data.local.entity.ConversationEntity
 import com.campus.charcoal.data.local.entity.DeletedConversationEntity
+import com.campus.charcoal.data.local.entity.MeshRelayEventEntity
 import com.campus.charcoal.data.local.entity.MessageEntity
 import com.campus.charcoal.data.local.entity.OutboxEventEntity
 import com.campus.charcoal.data.local.entity.ReactionEntity
@@ -30,9 +32,10 @@ import com.campus.charcoal.data.local.entity.ReactionEntity
         MessageEntity::class,
         ReactionEntity::class,
         OutboxEventEntity::class,
-        DeletedConversationEntity::class
+        DeletedConversationEntity::class,
+        MeshRelayEventEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class CharcoalDatabase : RoomDatabase() {
@@ -42,6 +45,7 @@ abstract class CharcoalDatabase : RoomDatabase() {
     abstract fun reactionDao(): ReactionDao
     abstract fun outboxDao(): OutboxDao
     abstract fun deletedConversationDao(): DeletedConversationDao
+    abstract fun meshRelayDao(): MeshRelayDao
 
     companion object {
         const val DATABASE_NAME = "charcoal_campus.db"
@@ -122,11 +126,38 @@ abstract class CharcoalDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS mesh_relay_events (
+                        messageId TEXT NOT NULL PRIMARY KEY,
+                        originPeerId TEXT NOT NULL,
+                        destinationPeerId TEXT NOT NULL,
+                        payloadType TEXT NOT NULL,
+                        envelopeJson TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        lastSenderPeerId TEXT,
+                        ttl INTEGER NOT NULL,
+                        hopCount INTEGER NOT NULL,
+                        forwardAttempts INTEGER NOT NULL,
+                        createdAtMillis INTEGER NOT NULL,
+                        updatedAtMillis INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_mesh_relay_events_destinationPeerId ON mesh_relay_events(destinationPeerId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_mesh_relay_events_status ON mesh_relay_events(status)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_mesh_relay_events_createdAtMillis ON mesh_relay_events(createdAtMillis)")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_1_2,
             MIGRATION_2_3,
             MIGRATION_3_4,
-            MIGRATION_4_5
+            MIGRATION_4_5,
+            MIGRATION_5_6
         )
 
         @Volatile

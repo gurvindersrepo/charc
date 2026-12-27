@@ -35,22 +35,23 @@ class NetworkStatusRepository(
     }
 
     private fun TransportStatus.toNetworkInfo(): NetworkInfo {
+        val activeLinks = connectedPeers.size.coerceAtLeast(if (connectedPeer != null) 1 else 0)
         val mapped = when (state) {
             PeerConnectionState.CONNECTED -> ConnectionState.DIRECT
             PeerConnectionState.SEARCHING, PeerConnectionState.CONNECTING -> ConnectionState.SEARCHING
             PeerConnectionState.AVAILABLE, PeerConnectionState.DISCONNECTED, PeerConnectionState.ERROR -> ConnectionState.OFFLINE
         }
         return NetworkInfo(
-            isDemoMode = connectedPeer == null,
+            isDemoMode = activeLinks == 0,
             meshStatus = mapped,
             radioStateLabel = state.label,
             nearbyPeersCount = discoveredPeers.size,
-            activeHopsCount = if (connectedPeer != null) 1 else 0,
+            activeHopsCount = activeLinks,
             bluetoothEnabled = bluetoothEnabled,
             wifiDirectEnabled = false,
-            transportSummary = statusMessage ?: "Bluetooth Classic RFCOMM direct 1-to-1 transport.",
-            localNodeId = localDeviceName,
-            encryptionSpec = "Plain UTF-8 over insecure RFCOMM (Stage 2 prototype)"
+            transportSummary = statusMessage ?: "Bluetooth Classic RFCOMM multi-peer offline transport.",
+            localNodeId = meshNetworkStatus.localNodeId.ifBlank { localDeviceName },
+            encryptionSpec = "Unencrypted JSON/binary over RFCOMM (E2E encryption planned)"
         )
     }
 }

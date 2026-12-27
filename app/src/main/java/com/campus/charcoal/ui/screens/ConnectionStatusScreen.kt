@@ -54,6 +54,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.campus.charcoal.data.mesh.MeshNetworkStatus
+import com.campus.charcoal.data.mesh.TopologyLinkState
+import com.campus.charcoal.data.mesh.TopologyPeer
 import com.campus.charcoal.data.transport.BluetoothPermissions
 import com.campus.charcoal.data.transport.DiscoveredPeer
 import com.campus.charcoal.data.transport.PeerConnectionState
@@ -69,6 +72,7 @@ import com.campus.charcoal.ui.theme.Spacing
 fun ConnectionStatusScreen(
     networkInfo: NetworkInfo,
     transportStatus: TransportStatus,
+    meshNetworkStatus: MeshNetworkStatus = MeshNetworkStatus(),
     reconnectedFailedCount: Int = 0,
     onRefresh: () -> Unit,
     onStartDiscovery: () -> Unit,
@@ -77,7 +81,9 @@ fun ConnectionStatusScreen(
     onStopListening: () -> Unit,
     onConnectPeer: (String) -> Unit,
     onDisconnect: () -> Unit,
+    onDisconnectPeer: (String) -> Unit = { onDisconnect() },
     onOpenPeerChat: (DiscoveredPeer) -> Unit,
+    onOpenRelayedChat: (TopologyPeer) -> Unit = {},
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -199,21 +205,33 @@ fun ConnectionStatusScreen(
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(24.dp)
+                    horizontalArrangement = Arrangement.spacedBy(20.dp)
                 ) {
                     MetricItem(
-                        label = "DEVICES",
-                        value = transportStatus.discoveredPeers.size.toString()
+                        label = "ACTIVE LINKS",
+                        value = meshNetworkStatus.activeLinksCount.coerceAtLeast(transportStatus.connectedPeers.size).toString()
                     )
                     MetricItem(
-                        label = "LISTENING",
-                        value = if (transportStatus.isListening) "On" else "Off"
+                        label = "RELAY",
+                        value = if (meshNetworkStatus.isActingAsRelay) "Active" else "Standby"
                     )
                     MetricItem(
-                        label = "BLUETOOTH",
+                        label = "QUEUED",
+                        value = meshNetworkStatus.pendingRelayCount.toString()
+                    )
+                    MetricItem(
+                        label = "BT",
                         value = if (transportStatus.bluetoothEnabled) "On" else "Off"
                     )
                 }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Text(
+                    text = meshNetworkStatus.statusSummary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CharcoalTheme.colors.textMuted
+                )
 
                 Spacer(modifier = Modifier.height(18.dp))
 
@@ -350,6 +368,123 @@ fun ConnectionStatusScreen(
 
             Spacer(modifier = Modifier.height(24.dp))
 
+            // Active connected peers (multi-peer links)
+            if (transportStatus.connectedPeers.isNotEmpty()) {
+                Text(
+                    text = "CONNECTED PEERS (${transportStatus.connectedPeers.size})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CharcoalTheme.colors.textMuted,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+
+                HorizontalDivider(thickness = 0.5.dp, color = CharcoalTheme.colors.divider)
+
+                transportStatus.connectedPeers.forEachIndexed { index, peer ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.BluetoothConnected,
+                            contentDescription = null,
+                            tint = CharcoalTheme.colors.accent,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = peer.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = peer.address,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CharcoalTheme.colors.textMuted
+                            )
+                        }
+                        Text(
+                            text = "Chat",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = CharcoalTheme.colors.accent,
+                            modifier = Modifier
+                                .clickable { onOpenPeerChat(peer) }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                        Text(
+                            text = "Drop",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .clickable { onDisconnectPeer(peer.address) }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                    if (index < transportStatus.connectedPeers.lastIndex) {
+                        HorizontalDivider(thickness = 0.5.dp, color = CharcoalTheme.colors.divider)
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(24.dp))
+            }
+
+            // Remote mesh peers reachable through an intermediate relay
+            val relayedPeers = meshNetworkStatus.knownPeers.filter {
+                !it.isDirectlyConnected && it.linkState == TopologyLinkState.REACHABLE_VIA_RELAY
+            }
+            if (relayedPeers.isNotEmpty()) {
+                Text(
+                    text = "REACHABLE VIA RELAY (${relayedPeers.size})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CharcoalTheme.colors.textMuted,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+
+                HorizontalDivider(thickness = 0.5.dp, color = CharcoalTheme.colors.divider)
+
+                relayedPeers.forEachIndexed { index, remotePeer ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenRelayedChat(remotePeer) }
+                            .padding(vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        MeshRingGlyph(size = 18.dp)
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = remotePeer.displayName,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${remotePeer.hopDistance} hops via relay · ${remotePeer.nodeId}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CharcoalTheme.colors.textMuted
+                            )
+                        }
+                        Text(
+                            text = "Chat",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = CharcoalTheme.colors.accent,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                    if (index < relayedPeers.lastIndex) {
+                        HorizontalDivider(thickness = 0.5.dp, color = CharcoalTheme.colors.divider)
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(24.dp))
+            }
+
             // Discovered & Paired devices
             Text(
                 text = "NEARBY & PAIRED DEVICES",
@@ -419,8 +554,8 @@ fun ConnectionStatusScreen(
             StatusDetailRow(
                 icon = Icons.Outlined.Memory,
                 title = "This device",
-                value = transportStatus.localDeviceName,
-                subtitle = "Messages show Pending until acknowledged by the receiving phone, or Failed if disconnected."
+                value = meshNetworkStatus.localNodeId.ifBlank { transportStatus.localDeviceName },
+                subtitle = "Mesh foundation uses stable node IDs with TTL limits and duplicate suppression. Payloads are not yet end-to-end encrypted or cryptographically signed."
             )
 
             Spacer(modifier = Modifier.height(24.dp))

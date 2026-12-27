@@ -291,16 +291,19 @@ fun CharcoalNavHost(
                 factory = ConnectionStatusViewModel.factory(
                     networkStatusRepository = container.networkStatusRepository,
                     transport = container.offlineTransport,
-                    messengerRepository = container.hybridMessengerRepository
+                    messengerRepository = container.hybridMessengerRepository,
+                    topologyTracker = container.peerTopologyTracker
                 )
             )
             val networkInfo by viewModel.networkInfo.collectAsStateWithLifecycle()
             val transportStatus by viewModel.transportStatus.collectAsStateWithLifecycle()
+            val meshNetworkStatus by viewModel.meshNetworkStatus.collectAsStateWithLifecycle()
             val reconnectedFailedCount by viewModel.reconnectedFailedCount.collectAsStateWithLifecycle()
 
             ConnectionStatusScreen(
                 networkInfo = networkInfo,
                 transportStatus = transportStatus,
+                meshNetworkStatus = meshNetworkStatus,
                 reconnectedFailedCount = reconnectedFailedCount,
                 onRefresh = viewModel::refreshEnvironment,
                 onStartDiscovery = viewModel::startDiscovery,
@@ -309,8 +312,18 @@ fun CharcoalNavHost(
                 onStopListening = viewModel::stopListening,
                 onConnectPeer = viewModel::connect,
                 onDisconnect = viewModel::disconnect,
+                onDisconnectPeer = viewModel::disconnectPeer,
                 onOpenPeerChat = { peer ->
                     viewModel.openConversationIdFor(peer) { convId ->
+                        navController.navigate(Routes.chat(convId))
+                    }
+                },
+                onOpenRelayedChat = { remotePeer ->
+                    viewModel.openRelayedConversationIdFor(
+                        nodeId = remotePeer.nodeId,
+                        displayName = remotePeer.displayName,
+                        hopDistance = remotePeer.hopDistance
+                    ) { convId ->
                         navController.navigate(Routes.chat(convId))
                     }
                 },

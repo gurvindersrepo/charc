@@ -8,11 +8,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.UUID
 
 class PreferencesRepository(context: Context? = null) {
 
     private val prefs: SharedPreferences? = context?.applicationContext
         ?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val _localNodeId = MutableStateFlow(loadOrCreateNodeId())
+    val localNodeId: StateFlow<String> = _localNodeId.asStateFlow()
 
     private val _hasCompletedOnboarding = MutableStateFlow(
         prefs?.getBoolean(KEY_ONBOARDING_DONE, false) ?: false
@@ -71,6 +75,15 @@ class PreferencesRepository(context: Context? = null) {
         )
     }
 
+    private fun loadOrCreateNodeId(): String {
+        val p = prefs ?: return "node-${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val existing = p.getString(KEY_LOCAL_NODE_ID, null)?.takeIf { it.isNotBlank() }
+        if (existing != null) return existing
+        val generated = "node-${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        p.edit().putString(KEY_LOCAL_NODE_ID, generated).apply()
+        return generated
+    }
+
     private fun loadSettings(): AppSettings {
         val p = prefs ?: return AppSettings()
         return AppSettings(
@@ -85,6 +98,7 @@ class PreferencesRepository(context: Context? = null) {
     companion object {
         private const val PREFS_NAME = "charcoal_prefs"
         private const val KEY_ONBOARDING_DONE = "onboarding_done"
+        private const val KEY_LOCAL_NODE_ID = "local_node_id"
         private const val KEY_DISPLAY_NAME = "profile_display_name"
         private const val KEY_HANDLE = "profile_handle"
         private const val KEY_DEPARTMENT = "profile_department"

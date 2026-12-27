@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
+import com.campus.charcoal.data.mesh.MeshEnvelope
 import com.campus.charcoal.data.storage.ImageStorageHelper
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -41,15 +42,17 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Direct 1-to-1 offline transport over Bluetooth Classic RFCOMM using length-prefixed
+ * Multi-peer offline transport manager over Bluetooth Classic RFCOMM using length-prefixed
  * typed binary framing:
  *   [1 byte frameType][4 bytes big-endian payloadLength][payload bytes]
  *
- * Supports:
- * - Text messages with optional reply references & strict Room-confirmed ACKs
- * - Chunked binary image transfers (16 KB raw chunks) with SHA-256 verification
- * - Live emoji reaction sync frames
- * - Cached profile picture sync (metadata SHA-256 check -> request only if changed -> reused binary chunk pipeline)
+ * Stage 6 refactor:
+ * - Maintains multiple simultaneous RFCOMM [PeerSession] instances keyed by peer address.
+ * - Independent reader coroutine, handshake timer, and per-socket write lock per peer.
+ * - Prevents duplicate connections to the same Bluetooth address or verified stable nodeId.
+ * - Isolates failures so one disconnected peer does not tear down other active links.
+ * - Supports relay-capable [MeshEnvelope] frames (`mesh_env`) alongside existing direct
+ *   text, chunked binary image (16 KB), reaction, and cached avatar sync pipelines.
  */
 class BluetoothRfcommTransport(
     context: Context,
@@ -66,7 +69,7 @@ class BluetoothRfcommTransport(
     private val _status = MutableStateFlow(initialStatus())
     override fun observeConnectionState(): Flow<TransportStatus> = _status.asStateFlow()
 
-    private val _incomingMessages = MutableSharedFlow<TransportMessage>(extraBufferCapacity = 32)
+    private val _incomingMessages = MutableSharedFlow<TransportMessage>(extraBufferCapacity = 64)
     override fun observeIncomingMessages(): Flow<TransportMessage> = _incomingMessages.asSharedFlow()
 
     private val _transferProgress = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
@@ -88,19 +91,41 @@ class BluetoothRfcommTransport(
     private var incomingAvatarReceivedHandler: (suspend (TransportAvatarReceived) -> Unit)? = null
 
     @Volatile
+    private var incomingMeshEnvelopeHandler: (suspend (MeshEnvelope, String) -> Unit)? = null
+
+    @Volatile
+    private var onPeerVerifiedHandler: (suspend (String, String, String, Boolean) -> Unit)? = null
+
+    @Volatile
     private var localAvatarProvider: (() -> TransportImageMessage?)? = null
 
     @Volatile
     private var localDisplayNameProvider: (() -> String)? = null
 
     @Volatile
-    private var handshakeCompleted: Boolean = false
+    private var localNodeIdProvider: (() -> String)? = null
 
-    private var handshakeJob: Job? = null
+    @Volatile
+    private var relayEnabledProvider: (() -> Boolean)? = null
+
     private var discoveryTimeoutJob: Job? = null
 
+    private class PeerSession(
+        val address: String,
+        @Volatile var nodeId: String,
+        @Volatile var peer: DiscoveredPeer,
+        val socket: BluetoothSocket,
+        val dataOut: DataOutputStream,
+        val writeLock: Any = Any(),
+        @Volatile var readerJob: Job? = null,
+        @Volatile var handshakeJob: Job? = null,
+        @Volatile var handshakeCompleted: Boolean = false,
+        @Volatile var relayCapable: Boolean = false,
+        @Volatile var lastSeenMillis: Long = System.currentTimeMillis()
+    )
+
     private data class PendingAck(
-        val peerId: String,
+        val peerAddress: String,
         val deferred: CompletableDeferred<Boolean>
     )
 
@@ -126,18 +151,17 @@ class BluetoothRfcommTransport(
         var lastChunkIndex: Int = -1
     )
 
+    // Multi-peer session registries
+    private val sessions = ConcurrentHashMap<String, PeerSession>()
+    private val nodeToAddress = ConcurrentHashMap<String, String>()
+    private val connectJobs = ConcurrentHashMap<String, Job>()
+
     private val pendingAcks = ConcurrentHashMap<String, PendingAck>()
     private val incomingTransfers = ConcurrentHashMap<String, IncomingImageTransfer>()
     private val cancelledOutboundTransfers = ConcurrentHashMap.newKeySet<String>()
-    private val writeLock = Any()
 
     private var acceptJob: Job? = null
-    private var connectJob: Job? = null
-    private var readerJob: Job? = null
-
     private var serverSocket: BluetoothServerSocket? = null
-    private var activeSocket: BluetoothSocket? = null
-    private var dataOut: DataOutputStream? = null
 
     private var receiverRegistered = false
     private val discoveryReceiver = object : BroadcastReceiver() {
@@ -158,22 +182,24 @@ class BluetoothRfcommTransport(
                         ?.takeIf { it.isNotBlank() }
                         ?: "Bluetooth device ($address)"
                     val bonded = runCatching { device.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
+                    val isAlreadyConnected = sessions[address]?.handshakeCompleted == true
                     addOrUpdatePeer(
                         DiscoveredPeer(
                             id = address,
                             name = name,
                             address = address,
                             isBonded = bonded,
-                            state = PeerConnectionState.AVAILABLE
+                            state = if (isAlreadyConnected) PeerConnectionState.CONNECTED else PeerConnectionState.AVAILABLE
                         )
                     )
                 }
 
                 BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
                     _status.update { current ->
+                        val verifiedPeers = currentVerifiedPeers()
                         val nextState = when {
-                            current.connectedPeer != null -> PeerConnectionState.CONNECTED
-                            current.state == PeerConnectionState.CONNECTING -> PeerConnectionState.CONNECTING
+                            verifiedPeers.isNotEmpty() -> PeerConnectionState.CONNECTED
+                            connectJobs.values.any { it.isActive } -> PeerConnectionState.CONNECTING
                             current.discoveredPeers.isNotEmpty() -> PeerConnectionState.AVAILABLE
                             current.state == PeerConnectionState.ERROR -> PeerConnectionState.ERROR
                             else -> PeerConnectionState.DISCONNECTED
@@ -182,7 +208,7 @@ class BluetoothRfcommTransport(
                             isDiscovering = false,
                             state = nextState,
                             statusMessage = when {
-                                current.connectedPeer != null -> current.statusMessage
+                                verifiedPeers.isNotEmpty() -> connectedSummary(verifiedPeers)
                                 current.discoveredPeers.isNotEmpty() -> "Select a device to connect"
                                 else -> "No nearby devices found. Make sure the other phone is discoverable."
                             }
@@ -194,14 +220,12 @@ class BluetoothRfcommTransport(
                     val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
                     val enabled = state == BluetoothAdapter.STATE_ON
                     if (!enabled) {
-                        closeActiveConnection(
+                        closeAllSessions(
                             nextState = PeerConnectionState.DISCONNECTED,
                             message = "Bluetooth is turned off."
                         )
                         stopListening()
                     } else {
-                        // Automatically resume RFCOMM listening so previously connected peers
-                        // can reconnect directly without making the phone discoverable again.
                         startListening()
                     }
                     _status.update { it.copy(bluetoothEnabled = enabled) }
@@ -242,41 +266,75 @@ class BluetoothRfcommTransport(
         localDisplayNameProvider = provider
     }
 
+    override fun setLocalNodeIdProvider(provider: () -> String) {
+        localNodeIdProvider = provider
+    }
+
+    override fun setRelayEnabledProvider(provider: () -> Boolean) {
+        relayEnabledProvider = provider
+    }
+
+    override fun setIncomingMeshEnvelopeHandler(handler: suspend (MeshEnvelope, String) -> Unit) {
+        incomingMeshEnvelopeHandler = handler
+    }
+
+    override fun setOnPeerVerifiedHandler(handler: suspend (String, String, String, Boolean) -> Unit) {
+        onPeerVerifiedHandler = handler
+    }
+
+    fun getVerifiedNodeIds(): List<String> = sessions.values
+        .filter { it.handshakeCompleted }
+        .map { it.nodeId }
+
+    fun getVerifiedAddressForNode(nodeId: String): String? = nodeToAddress[nodeId]
+
     override fun cancelConnection() {
-        connectJob?.cancel()
-        connectJob = null
-        handshakeJob?.cancel()
-        handshakeJob = null
-        closeActiveConnection(
-            nextState = PeerConnectionState.DISCONNECTED,
-            message = "Connection canceled."
-        )
+        connectJobs.values.forEach { it.cancel() }
+        connectJobs.clear()
+        val unverified = sessions.values.filter { !it.handshakeCompleted }.map { it.address }
+        unverified.forEach { address ->
+            closeSession(address, nextState = null, message = "Connection canceled.")
+        }
+        publishSessionStatus(message = if (sessions.isEmpty()) "Connection canceled." else null)
     }
 
     override fun announceLocalAvatar() {
         val avatar = localAvatarProvider?.invoke() ?: return
-        if (activeSocket == null || dataOut == null) return
+        val verified = sessions.values.filter { it.handshakeCompleted }
+        if (verified.isEmpty()) return
+        val frame = JSONObject()
+            .put("type", JSON_TYPE_AVATAR_META)
+            .put("displayName", avatar.senderName)
+            .put("sha256", avatar.sha256)
+            .put("sizeBytes", avatar.sizeBytes)
+            .toString()
         scope.launch {
-            sendJsonFrame(
-                JSONObject()
-                    .put("type", JSON_TYPE_AVATAR_META)
-                    .put("displayName", avatar.senderName)
-                    .put("sha256", avatar.sha256)
-                    .put("sizeBytes", avatar.sizeBytes)
-                    .toString()
-            )
+            verified.forEach { session ->
+                sendJsonFrameToSession(session, frame)
+            }
         }
     }
 
+    override suspend fun sendEnvelopeToPeer(peerNodeId: String, envelope: MeshEnvelope): Boolean =
+        withContext(Dispatchers.IO) {
+            val session = resolveSession(peerNodeId) ?: return@withContext false
+            if (!session.handshakeCompleted || !session.socket.isConnected) return@withContext false
+            val frame = JSONObject()
+                .put("type", JSON_TYPE_MESH_ENVELOPE)
+                .put("env", envelope.toJsonString())
+                .toString()
+            sendJsonFrameToSession(session, frame)
+        }
+
     override suspend fun sendReaction(reaction: TransportReaction): Boolean = withContext(Dispatchers.IO) {
-        val connectedPeer = _status.value.connectedPeer ?: return@withContext false
-        if (activeSocket == null || dataOut == null) return@withContext false
+        val session = primaryVerifiedSession() ?: return@withContext false
         val eventId = reaction.eventId.ifBlank { "rx-${reaction.messageId}-${reaction.timestampMillis}" }
 
         val ackDeferred = CompletableDeferred<Boolean>()
-        pendingAcks[eventId] = PendingAck(peerId = connectedPeer.id, deferred = ackDeferred)
+        pendingAcks[eventId] = PendingAck(peerAddress = session.address, deferred = ackDeferred)
 
-        val sent = sendJsonFrame(
+        val sent = sendJsonFrameToSession(
+            session,
             JSONObject()
                 .put("type", JSON_TYPE_REACTION)
                 .put("eventId", eventId)
@@ -298,13 +356,18 @@ class BluetoothRfcommTransport(
 
     override fun cancelTransfer(messageId: String) {
         cancelledOutboundTransfers.add(messageId)
+        val aborted = incomingTransfers[messageId]
         abortIncomingTransfer(messageId)
-        sendJsonFrame(
-            JSONObject()
-                .put("type", JSON_TYPE_IMG_CANCEL)
-                .put("id", messageId)
-                .toString()
-        )
+        val target = aborted?.let { sessions[it.senderId] } ?: primaryVerifiedSession()
+        if (target != null) {
+            sendJsonFrameToSession(
+                target,
+                JSONObject()
+                    .put("type", JSON_TYPE_IMG_CANCEL)
+                    .put("id", messageId)
+                    .toString()
+            )
+        }
         clearProgress(messageId)
     }
 
@@ -324,7 +387,7 @@ class BluetoothRfcommTransport(
             statusMessage = when {
                 !supported -> "Bluetooth hardware not available on this device."
                 !enabled -> "Turn on Bluetooth to discover or connect."
-                else -> "Ready. Listen or scan for a nearby phone."
+                else -> "Ready. Listen or scan for nearby phones."
             }
         )
     }
@@ -357,17 +420,14 @@ class BluetoothRfcommTransport(
         bonded.forEach { device ->
             val address = device.address ?: return@forEach
             val name = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Paired device ($address)"
+            val connected = sessions[address]?.handshakeCompleted == true
             addOrUpdatePeer(
                 DiscoveredPeer(
                     id = address,
                     name = name,
                     address = address,
                     isBonded = true,
-                    state = if (_status.value.connectedPeer?.address == address) {
-                        PeerConnectionState.CONNECTED
-                    } else {
-                        PeerConnectionState.AVAILABLE
-                    }
+                    state = if (connected) PeerConnectionState.CONNECTED else PeerConnectionState.AVAILABLE
                 )
             )
         }
@@ -418,8 +478,8 @@ class BluetoothRfcommTransport(
                     current.copy(
                         isListening = true,
                         bluetoothEnabled = true,
-                        statusMessage = if (current.connectedPeer == null) {
-                            "Listening for an incoming Charcoal connection…"
+                        statusMessage = if (currentVerifiedPeers().isEmpty()) {
+                            "Listening for incoming Charcoal connections…"
                         } else {
                             current.statusMessage
                         }
@@ -430,6 +490,10 @@ class BluetoothRfcommTransport(
                     val socket = localServer.accept() ?: break
                     val remote = socket.remoteDevice
                     val peerAddress = remote.address ?: "unknown"
+                    if (sessions.size >= MAX_CONCURRENT_PEERS) {
+                        runCatching { socket.close() }
+                        continue
+                    }
                     val peerName = runCatching { remote.name }.getOrNull()
                         ?.takeIf { it.isNotBlank() }
                         ?: "Bluetooth peer ($peerAddress)"
@@ -444,11 +508,12 @@ class BluetoothRfcommTransport(
                 }
             } catch (e: IOException) {
                 if (_status.value.isListening) {
+                    val verified = currentVerifiedPeers()
                     _status.update {
                         it.copy(
                             isListening = false,
-                            state = if (it.connectedPeer != null) PeerConnectionState.CONNECTED else PeerConnectionState.DISCONNECTED,
-                            statusMessage = if (it.connectedPeer != null) it.statusMessage else "Listener stopped."
+                            state = if (verified.isNotEmpty()) PeerConnectionState.CONNECTED else PeerConnectionState.DISCONNECTED,
+                            statusMessage = if (verified.isNotEmpty()) connectedSummary(verified) else "Listener stopped."
                         )
                     }
                 }
@@ -487,9 +552,7 @@ class BluetoothRfcommTransport(
 
         if (_transferProgress.value.isNotEmpty()) {
             _status.update {
-                it.copy(
-                    statusMessage = "Finish the active image transfer before scanning."
-                )
+                it.copy(statusMessage = "Finish the active image transfer before scanning.")
             }
             return
         }
@@ -512,11 +575,12 @@ class BluetoothRfcommTransport(
                     stopDiscovery()
                 }
             }
+            val hasConnections = currentVerifiedPeers().isNotEmpty()
             _status.update { current ->
                 current.copy(
                     isDiscovering = true,
                     bluetoothEnabled = true,
-                    state = if (current.connectedPeer != null) PeerConnectionState.CONNECTED else PeerConnectionState.SEARCHING,
+                    state = if (hasConnections) PeerConnectionState.CONNECTED else PeerConnectionState.SEARCHING,
                     statusMessage = "Scanning for nearby Bluetooth devices…"
                 )
             }
@@ -524,7 +588,7 @@ class BluetoothRfcommTransport(
             _status.update { current ->
                 current.copy(
                     isDiscovering = false,
-                    state = PeerConnectionState.ERROR,
+                    state = if (currentVerifiedPeers().isNotEmpty()) PeerConnectionState.CONNECTED else PeerConnectionState.ERROR,
                     statusMessage = "Could not start Bluetooth scan. Check Location/Bluetooth permissions."
                 )
             }
@@ -542,11 +606,12 @@ class BluetoothRfcommTransport(
                 btAdapter.cancelDiscovery()
             }
         }
+        val verified = currentVerifiedPeers()
         _status.update { current ->
             current.copy(
                 isDiscovering = false,
                 state = when {
-                    current.connectedPeer != null -> PeerConnectionState.CONNECTED
+                    verified.isNotEmpty() -> PeerConnectionState.CONNECTED
                     current.discoveredPeers.isNotEmpty() -> PeerConnectionState.AVAILABLE
                     else -> PeerConnectionState.DISCONNECTED
                 }
@@ -570,106 +635,126 @@ class BluetoothRfcommTransport(
             return
         }
 
-        val existingPeer = _status.value.discoveredPeers.firstOrNull { it.id == peerId }
-        val targetDevice = runCatching { btAdapter.getRemoteDevice(peerId) }.getOrNull()
+        val resolvedAddress = nodeToAddress[peerId] ?: peerId
+        if (sessions[resolvedAddress]?.handshakeCompleted == true) {
+            return // Already connected to this exact peer
+        }
+        if (sessions.size >= MAX_CONCURRENT_PEERS) {
+            _status.update { it.copy(statusMessage = "Maximum peer links reached ($MAX_CONCURRENT_PEERS).") }
+            return
+        }
+        if (connectJobs[resolvedAddress]?.isActive == true) {
+            return // Avoid duplicate concurrent connect attempts to the same peer
+        }
+
+        val existingPeer = _status.value.discoveredPeers.firstOrNull { it.address == resolvedAddress || it.id == resolvedAddress }
+        val targetDevice = runCatching { btAdapter.getRemoteDevice(resolvedAddress) }.getOrNull()
         if (targetDevice == null) {
             _status.update { it.copy(state = PeerConnectionState.ERROR, statusMessage = "Invalid Bluetooth device address.") }
             return
         }
 
-        if (_status.value.connectedPeer?.id == peerId && _status.value.state == PeerConnectionState.CONNECTED) {
-            return // Already connected to this exact peer
+        // Only pause discovery while initiating a socket so existing connections remain unaffected
+        if (_status.value.isDiscovering) {
+            stopDiscovery()
         }
-        if (connectJob?.isActive == true && _status.value.state == PeerConnectionState.CONNECTING) {
-            return // Avoid duplicate concurrent connect attempts
-        }
-        stopDiscovery()
 
         val peerName = existingPeer?.name
             ?: runCatching { targetDevice.name }.getOrNull()?.takeIf { it.isNotBlank() }
-            ?: "Bluetooth peer ($peerId)"
+            ?: "Bluetooth peer ($resolvedAddress)"
 
-        _status.update { current ->
-            current.copy(
-                state = PeerConnectionState.CONNECTING,
-                statusMessage = "Connecting to $peerName…"
-            )
+        if (currentVerifiedPeers().isEmpty()) {
+            _status.update { it.copy(state = PeerConnectionState.CONNECTING, statusMessage = "Connecting to $peerName…") }
+        } else {
+            _status.update { it.copy(statusMessage = "Adding link to $peerName…") }
         }
 
-        connectJob = scope.launch {
+        val job = scope.launch {
             var socket: BluetoothSocket? = null
             try {
                 socket = targetDevice.createInsecureRfcommSocketToServiceRecord(SERVICE_UUID)
                 socket.connect()
                 val connectedPeer = DiscoveredPeer(
-                    id = peerId,
+                    id = resolvedAddress,
                     name = peerName,
-                    address = peerId,
+                    address = resolvedAddress,
                     isBonded = runCatching { targetDevice.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false),
                     state = PeerConnectionState.CONNECTED
                 )
                 handleConnectedSocket(socket, connectedPeer)
             } catch (e: IOException) {
                 runCatching { socket?.close() }
-                _status.update { current ->
-                    current.copy(
-                        state = PeerConnectionState.ERROR,
-                        connectedPeer = null,
-                        statusMessage = "Could not connect to $peerName. Make sure Charcoal is listening on that phone."
-                    )
-                }
+                publishSessionStatus(
+                    fallbackState = PeerConnectionState.ERROR,
+                    message = "Could not connect to $peerName. Make sure Charcoal is listening on that phone."
+                )
             } catch (e: SecurityException) {
                 runCatching { socket?.close() }
-                _status.update { current ->
-                    current.copy(
-                        state = PeerConnectionState.ERROR,
-                        connectedPeer = null,
-                        statusMessage = "Bluetooth permission denied while connecting."
-                    )
-                }
+                publishSessionStatus(
+                    fallbackState = PeerConnectionState.ERROR,
+                    message = "Bluetooth permission denied while connecting."
+                )
+            } finally {
+                connectJobs.remove(resolvedAddress)
             }
         }
+        connectJobs[resolvedAddress] = job
     }
 
     private fun handleConnectedSocket(socket: BluetoothSocket, peer: DiscoveredPeer) {
-        closeActiveConnection(nextState = PeerConnectionState.CONNECTING, message = null)
-
-        activeSocket = socket
-        dataOut = DataOutputStream(socket.outputStream)
-        handshakeCompleted = false
-
-        _status.update { current ->
-            current.copy(
-                state = PeerConnectionState.CONNECTING,
-                connectedPeer = null,
-                isDiscovering = false,
-                statusMessage = "Verifying Charcoal peer (${peer.name})…"
-            )
+        // Prevent duplicate connections to the same Bluetooth address without dropping active sessions
+        val existing = sessions[peer.address]
+        if (existing != null && existing.socket.isConnected) {
+            runCatching { socket.close() }
+            return
         }
 
-        // Send application-level CHARC handshake before promoting to CONNECTED
+        val session = PeerSession(
+            address = peer.address,
+            nodeId = peer.address,
+            peer = peer,
+            socket = socket,
+            dataOut = DataOutputStream(socket.outputStream)
+        )
+        sessions[peer.address] = session
+
+        publishSessionStatus(
+            fallbackState = PeerConnectionState.CONNECTING,
+            message = if (currentVerifiedPeers().isEmpty()) {
+                "Verifying Charcoal peer (${peer.name})…"
+            } else {
+                "Verifying additional peer (${peer.name})…"
+            }
+        )
+
+        // Send application-level CHARC handshake with stable nodeId & relay capability
         val myName = localDisplayNameProvider?.invoke()?.takeIf { it.isNotBlank() }
             ?: _status.value.localDeviceName
-        sendJsonFrame(
+        val myNodeId = localNodeIdProvider?.invoke()?.takeIf { it.isNotBlank() } ?: "node-unknown"
+        val myRelay = relayEnabledProvider?.invoke() ?: true
+        sendJsonFrameToSession(
+            session,
             JSONObject()
                 .put("type", JSON_TYPE_HELLO)
                 .put("protocol", PROTOCOL_VERSION)
                 .put("name", myName)
+                .put("nodeId", myNodeId)
+                .put("relayEnabled", myRelay)
                 .toString()
         )
 
-        handshakeJob?.cancel()
-        handshakeJob = scope.launch {
+        session.handshakeJob = scope.launch {
             kotlinx.coroutines.delay(HANDSHAKE_TIMEOUT_MS)
-            if (!handshakeCompleted && activeSocket === socket) {
-                closeActiveConnection(
+            if (!session.handshakeCompleted && sessions[peer.address] === session) {
+                closeSession(
+                    address = peer.address,
                     nextState = PeerConnectionState.ERROR,
                     message = "${peer.name} did not complete Charcoal handshake. Make sure Charcoal is open on that phone."
                 )
             }
         }
 
-        readerJob = scope.launch {
+        session.readerJob = scope.launch {
             try {
                 val dataIn = DataInputStream(socket.inputStream)
                 while (true) {
@@ -680,11 +765,12 @@ class BluetoothRfcommTransport(
                     }
                     val payload = ByteArray(length)
                     dataIn.readFully(payload)
+                    session.lastSeenMillis = System.currentTimeMillis()
 
                     when (frameType) {
                         FRAME_JSON -> {
                             val rawJson = String(payload, StandardCharsets.UTF_8)
-                            handleJsonFrame(rawJson, peer)
+                            handleJsonFrame(rawJson, session)
                         }
 
                         FRAME_IMG_CHUNK -> {
@@ -693,67 +779,99 @@ class BluetoothRfcommTransport(
                     }
                 }
             } catch (e: EOFException) {
-                closeActiveConnection(
+                closeSession(
+                    address = peer.address,
                     nextState = PeerConnectionState.DISCONNECTED,
-                    message = "${peer.name} disconnected."
+                    message = "${session.peer.name} disconnected."
                 )
             } catch (e: IOException) {
-                closeActiveConnection(
+                closeSession(
+                    address = peer.address,
                     nextState = PeerConnectionState.DISCONNECTED,
-                    message = "Connection lost with ${peer.name}."
+                    message = "Connection lost with ${session.peer.name}."
                 )
             }
         }
     }
 
-    private suspend fun handleJsonFrame(rawLine: String, peer: DiscoveredPeer) {
+    private suspend fun handleJsonFrame(rawLine: String, session: PeerSession) {
         val json = runCatching { JSONObject(rawLine) }.getOrNull() ?: return
+        val peer = session.peer
         when (json.optString("type")) {
             JSON_TYPE_HELLO, JSON_TYPE_HELLO_ACK -> {
                 val remoteVersion = json.optInt("protocol", 0)
                 if (remoteVersion != PROTOCOL_VERSION) {
-                    closeActiveConnection(
+                    closeSession(
+                        address = session.address,
                         nextState = PeerConnectionState.ERROR,
                         message = "Incompatible Charcoal protocol version on ${peer.name}."
                     )
                     return
                 }
                 val remoteName = json.optString("name").takeIf { it.isNotBlank() } ?: peer.name
+                val remoteNodeId = json.optString("nodeId").takeIf { it.isNotBlank() } ?: session.address
+                val remoteRelay = json.optBoolean("relayEnabled", false)
+
+                // Deduplicate by stable nodeId if another active session already owns this identity
+                val existingAddrForNode = nodeToAddress[remoteNodeId]
+                if (existingAddrForNode != null && existingAddrForNode != session.address &&
+                    sessions[existingAddrForNode]?.handshakeCompleted == true
+                ) {
+                    closeSession(
+                        address = session.address,
+                        nextState = null,
+                        message = null
+                    )
+                    return
+                }
+
                 val verifiedPeer = peer.copy(name = remoteName, state = PeerConnectionState.CONNECTED)
+                session.peer = verifiedPeer
+                session.nodeId = remoteNodeId
+                session.relayCapable = remoteRelay
+                nodeToAddress[remoteNodeId] = session.address
 
                 if (json.optString("type") == JSON_TYPE_HELLO) {
                     val myName = localDisplayNameProvider?.invoke()?.takeIf { it.isNotBlank() }
                         ?: _status.value.localDeviceName
-                    sendJsonFrame(
+                    val myNodeId = localNodeIdProvider?.invoke()?.takeIf { it.isNotBlank() } ?: "node-unknown"
+                    val myRelay = relayEnabledProvider?.invoke() ?: true
+                    sendJsonFrameToSession(
+                        session,
                         JSONObject()
                             .put("type", JSON_TYPE_HELLO_ACK)
                             .put("protocol", PROTOCOL_VERSION)
                             .put("name", myName)
+                            .put("nodeId", myNodeId)
+                            .put("relayEnabled", myRelay)
                             .toString()
                     )
                 }
 
-                if (!handshakeCompleted) {
-                    handshakeCompleted = true
-                    handshakeJob?.cancel()
+                if (!session.handshakeCompleted) {
+                    session.handshakeCompleted = true
+                    session.handshakeJob?.cancel()
                     addOrUpdatePeer(verifiedPeer)
-                    _status.update { current ->
-                        current.copy(
-                            state = PeerConnectionState.CONNECTED,
-                            connectedPeer = verifiedPeer,
-                            isDiscovering = false,
-                            statusMessage = "Connected directly to ${verifiedPeer.name}"
-                        )
+                    publishSessionStatus()
+                    scope.launch {
+                        onPeerVerifiedHandler?.invoke(remoteNodeId, session.address, remoteName, remoteRelay)
                     }
-                    announceLocalAvatar()
+                    announceLocalAvatarToSession(session)
                 }
+            }
+
+            JSON_TYPE_MESH_ENVELOPE -> {
+                if (!session.handshakeCompleted) return
+                val rawEnv = json.optString("env")
+                val envelope = MeshEnvelope.fromJsonString(rawEnv) ?: return
+                incomingMeshEnvelopeHandler?.invoke(envelope, session.nodeId)
             }
 
             JSON_TYPE_ACK -> {
                 val ackedId = json.optString("id")
                 if (ackedId.isEmpty()) return
                 val pending = pendingAcks[ackedId] ?: return
-                if (pending.peerId == peer.id) {
+                if (pending.peerAddress == session.address) {
                     pendingAcks.remove(ackedId)?.deferred?.complete(true)
                 }
             }
@@ -765,7 +883,7 @@ class BluetoothRfcommTransport(
 
                 val msg = TransportMessage(
                     id = id,
-                    senderId = peer.id,
+                    senderId = peer.address,
                     senderName = json.optString("senderName").ifBlank { peer.name },
                     text = text,
                     timestampMillis = json.optLong("ts", System.currentTimeMillis()),
@@ -784,12 +902,12 @@ class BluetoothRfcommTransport(
 
                 when (persistResult) {
                     IncomingPersistResult.PERSISTED -> {
-                        sendAck(id)
+                        sendAck(session, id)
                         _incomingMessages.emit(msg)
                     }
 
                     IncomingPersistResult.DUPLICATE_EXISTS -> {
-                        sendAck(id)
+                        sendAck(session, id)
                     }
 
                     IncomingPersistResult.FAILED -> Unit
@@ -802,7 +920,7 @@ class BluetoothRfcommTransport(
                 val eventId = json.optString("eventId")
                 val reaction = TransportReaction(
                     messageId = messageId,
-                    senderId = peer.id,
+                    senderId = peer.address,
                     emoji = emoji,
                     timestampMillis = json.optLong("ts", System.currentTimeMillis()),
                     eventId = eventId
@@ -817,28 +935,29 @@ class BluetoothRfcommTransport(
                     (persistResult == IncomingPersistResult.PERSISTED ||
                         persistResult == IncomingPersistResult.DUPLICATE_EXISTS)
                 ) {
-                    sendAck(eventId)
+                    sendAck(session, eventId)
                 }
             }
 
             JSON_TYPE_AVATAR_META -> {
                 val sha256 = json.optString("sha256").takeIf { it.isNotBlank() } ?: return
                 val meta = TransportAvatarMeta(
-                    peerId = peer.id,
+                    peerId = peer.address,
                     displayName = json.optString("displayName").ifBlank { peer.name },
                     sha256 = sha256,
                     sizeBytes = json.optLong("sizeBytes", 0L)
                 )
                 val needsDownload = incomingAvatarMetaHandler?.invoke(meta) ?: false
                 if (needsDownload) {
-                    sendJsonFrame(JSONObject().put("type", JSON_TYPE_AVATAR_REQUEST).toString())
+                    sendJsonFrameToSession(session, JSONObject().put("type", JSON_TYPE_AVATAR_REQUEST).toString())
                 }
             }
 
             JSON_TYPE_AVATAR_REQUEST -> {
                 val localAvatar = localAvatarProvider?.invoke() ?: return
                 scope.launch {
-                    streamBinaryImage(
+                    streamBinaryImageToSession(
+                        session = session,
                         image = localAvatar,
                         purpose = PURPOSE_AVATAR,
                         awaitAck = false,
@@ -863,7 +982,7 @@ class BluetoothRfcommTransport(
                 incomingTransfers[id] = IncomingImageTransfer(
                     id = id,
                     purpose = purpose,
-                    senderId = peer.id,
+                    senderId = peer.address,
                     senderName = json.optString("senderName").ifBlank { peer.name },
                     fileName = json.optString("fileName").ifBlank { "$id.jpg" },
                     mimeType = json.optString("mimeType").ifBlank { "image/jpeg" },
@@ -943,7 +1062,7 @@ class BluetoothRfcommTransport(
                 if (persistResult == IncomingPersistResult.PERSISTED ||
                     persistResult == IncomingPersistResult.DUPLICATE_EXISTS
                 ) {
-                    sendAck(id)
+                    sendAck(session, id)
                 }
             }
 
@@ -993,17 +1112,25 @@ class BluetoothRfcommTransport(
         message: TransportMessage,
         onLocalSent: suspend (String) -> Unit
     ): SendResult = withContext(Dispatchers.IO) {
-        val currentSocket = activeSocket
-        val connectedPeer = _status.value.connectedPeer
-        if (currentSocket == null || !currentSocket.isConnected || dataOut == null || connectedPeer == null) {
-            return@withContext SendResult.Failed(message.id, "Not connected to peer")
+        val session = primaryVerifiedSession()
+            ?: return@withContext SendResult.Failed(message.id, "Not connected to peer")
+        sendMessageToSession(session, message, onLocalSent)
+    }
+
+    private suspend fun sendMessageToSession(
+        session: PeerSession,
+        message: TransportMessage,
+        onLocalSent: suspend (String) -> Unit
+    ): SendResult {
+        if (!session.socket.isConnected || !session.handshakeCompleted) {
+            return SendResult.Failed(message.id, "Not connected to peer")
         }
         if (message.text.isBlank()) {
-            return@withContext SendResult.Failed(message.id, "Empty message")
+            return SendResult.Failed(message.id, "Empty message")
         }
 
         val ackDeferred = CompletableDeferred<Boolean>()
-        pendingAcks[message.id] = PendingAck(peerId = connectedPeer.id, deferred = ackDeferred)
+        pendingAcks[message.id] = PendingAck(peerAddress = session.address, deferred = ackDeferred)
 
         val frame = JSONObject()
             .put("type", JSON_TYPE_MESSAGE)
@@ -1022,9 +1149,9 @@ class BluetoothRfcommTransport(
             }
             .toString()
 
-        if (!sendJsonFrame(frame)) {
+        if (!sendJsonFrameToSession(session, frame)) {
             pendingAcks.remove(message.id)
-            return@withContext SendResult.Failed(message.id, "Write failed (connection lost)")
+            return SendResult.Failed(message.id, "Write failed (connection lost)")
         }
 
         onLocalSent(message.id)
@@ -1034,10 +1161,10 @@ class BluetoothRfcommTransport(
         } == true
 
         pendingAcks.remove(message.id)
-        if (ackReceived) {
+        return if (ackReceived) {
             SendResult.Delivered(message.id)
         } else {
-            val reason = if (activeSocket == null || _status.value.connectedPeer == null) {
+            val reason = if (sessions[session.address] == null) {
                 "Disconnected before acknowledgement"
             } else {
                 "Timed out waiting for acknowledgement"
@@ -1050,24 +1177,28 @@ class BluetoothRfcommTransport(
         image: TransportImageMessage,
         onProgress: (TransferProgress) -> Unit,
         onLocalSent: suspend (String) -> Unit
-    ): SendResult = streamBinaryImage(
-        image = image,
-        purpose = PURPOSE_CHAT,
-        awaitAck = true,
-        onProgress = onProgress,
-        onLocalSent = onLocalSent
-    )
+    ): SendResult {
+        val session = primaryVerifiedSession()
+            ?: return SendResult.Failed(image.id, "Not connected to peer")
+        return streamBinaryImageToSession(
+            session = session,
+            image = image,
+            purpose = PURPOSE_CHAT,
+            awaitAck = true,
+            onProgress = onProgress,
+            onLocalSent = onLocalSent
+        )
+    }
 
-    private suspend fun streamBinaryImage(
+    private suspend fun streamBinaryImageToSession(
+        session: PeerSession,
         image: TransportImageMessage,
         purpose: String,
         awaitAck: Boolean,
         onProgress: (TransferProgress) -> Unit,
         onLocalSent: suspend (String) -> Unit
     ): SendResult = withContext(Dispatchers.IO) {
-        val currentSocket = activeSocket
-        val connectedPeer = _status.value.connectedPeer
-        if (currentSocket == null || !currentSocket.isConnected || dataOut == null || connectedPeer == null) {
+        if (!session.socket.isConnected || !session.handshakeCompleted) {
             return@withContext SendResult.Failed(image.id, "Not connected to peer")
         }
 
@@ -1084,7 +1215,7 @@ class BluetoothRfcommTransport(
         cancelledOutboundTransfers.remove(image.id)
         val ackDeferred = if (awaitAck) {
             CompletableDeferred<Boolean>().also {
-                pendingAcks[image.id] = PendingAck(peerId = connectedPeer.id, deferred = it)
+                pendingAcks[image.id] = PendingAck(peerAddress = session.address, deferred = it)
             }
         } else {
             null
@@ -1112,7 +1243,7 @@ class BluetoothRfcommTransport(
             }
             .toString()
 
-        if (!sendJsonFrame(startFrame)) {
+        if (!sendJsonFrameToSession(session, startFrame)) {
             pendingAcks.remove(image.id)
             return@withContext SendResult.Failed(image.id, "Failed to start image transfer")
         }
@@ -1136,7 +1267,7 @@ class BluetoothRfcommTransport(
                     }
 
                     val chunkPacket = buildChunkPacket(image.id, chunkIndex, totalChunks, buffer, read)
-                    if (!sendTypedFrame(FRAME_IMG_CHUNK, chunkPacket)) {
+                    if (!sendTypedFrameToSession(session, FRAME_IMG_CHUNK, chunkPacket)) {
                         pendingAcks.remove(image.id)
                         clearProgress(image.id)
                         return@withContext SendResult.Failed(image.id, "Connection lost during transfer")
@@ -1159,7 +1290,7 @@ class BluetoothRfcommTransport(
                 .put("id", image.id)
                 .toString()
 
-            if (!sendJsonFrame(completeFrame)) {
+            if (!sendJsonFrameToSession(session, completeFrame)) {
                 pendingAcks.remove(image.id)
                 clearProgress(image.id)
                 return@withContext SendResult.Failed(image.id, "Connection lost finalizing transfer")
@@ -1180,7 +1311,7 @@ class BluetoothRfcommTransport(
             if (ackReceived) {
                 SendResult.Delivered(image.id)
             } else {
-                val reason = if (activeSocket == null || _status.value.connectedPeer == null) {
+                val reason = if (sessions[session.address] == null) {
                     "Disconnected before verification"
                 } else {
                     "Peer did not verify image receipt"
@@ -1191,6 +1322,21 @@ class BluetoothRfcommTransport(
             pendingAcks.remove(image.id)
             clearProgress(image.id)
             SendResult.Failed(image.id, "Error reading or sending image")
+        }
+    }
+
+    private fun announceLocalAvatarToSession(session: PeerSession) {
+        val avatar = localAvatarProvider?.invoke() ?: return
+        scope.launch {
+            sendJsonFrameToSession(
+                session,
+                JSONObject()
+                    .put("type", JSON_TYPE_AVATAR_META)
+                    .put("displayName", avatar.senderName)
+                    .put("sha256", avatar.sha256)
+                    .put("sizeBytes", avatar.sizeBytes)
+                    .toString()
+            )
         }
     }
 
@@ -1212,8 +1358,9 @@ class BluetoothRfcommTransport(
         return baos.toByteArray()
     }
 
-    private fun sendAck(messageId: String) {
-        sendJsonFrame(
+    private fun sendAck(session: PeerSession, messageId: String) {
+        sendJsonFrameToSession(
+            session,
             JSONObject()
                 .put("type", JSON_TYPE_ACK)
                 .put("id", messageId)
@@ -1221,18 +1368,17 @@ class BluetoothRfcommTransport(
         )
     }
 
-    private fun sendJsonFrame(json: String): Boolean {
-        return sendTypedFrame(FRAME_JSON, json.toByteArray(StandardCharsets.UTF_8))
+    private fun sendJsonFrameToSession(session: PeerSession, json: String): Boolean {
+        return sendTypedFrameToSession(session, FRAME_JSON, json.toByteArray(StandardCharsets.UTF_8))
     }
 
-    private fun sendTypedFrame(frameType: Int, payload: ByteArray): Boolean {
-        val out = dataOut ?: return false
-        return synchronized(writeLock) {
+    private fun sendTypedFrameToSession(session: PeerSession, frameType: Int, payload: ByteArray): Boolean {
+        return synchronized(session.writeLock) {
             try {
-                out.writeByte(frameType)
-                out.writeInt(payload.size)
-                out.write(payload)
-                out.flush()
+                session.dataOut.writeByte(frameType)
+                session.dataOut.writeInt(payload.size)
+                session.dataOut.write(payload)
+                session.dataOut.flush()
                 true
             } catch (e: IOException) {
                 false
@@ -1259,57 +1405,127 @@ class BluetoothRfcommTransport(
     }
 
     override fun disconnect() {
-        connectJob?.cancel()
-        connectJob = null
-        closeActiveConnection(
+        connectJobs.values.forEach { it.cancel() }
+        connectJobs.clear()
+        closeAllSessions(
             nextState = PeerConnectionState.DISCONNECTED,
             message = "Disconnected."
         )
     }
 
-    private fun closeActiveConnection(
-        nextState: PeerConnectionState,
+    override fun disconnectPeer(peerId: String) {
+        val address = nodeToAddress[peerId] ?: peerId
+        connectJobs.remove(address)?.cancel()
+        closeSession(
+            address = address,
+            nextState = PeerConnectionState.DISCONNECTED,
+            message = null
+        )
+    }
+
+    private fun closeAllSessions(nextState: PeerConnectionState, message: String?) {
+        val addresses = sessions.keys.toList()
+        addresses.forEach { addr ->
+            closeSession(addr, nextState = nextState, message = null)
+        }
+        _transferProgress.value = emptyMap()
+        publishSessionStatus(fallbackState = nextState, message = message)
+    }
+
+    private fun closeSession(
+        address: String,
+        nextState: PeerConnectionState?,
         message: String?
     ) {
-        handshakeJob?.cancel()
-        handshakeJob = null
-        handshakeCompleted = false
-        readerJob?.cancel()
-        readerJob = null
+        val session = sessions.remove(address) ?: return
+        if (nodeToAddress[session.nodeId] == address) {
+            nodeToAddress.remove(session.nodeId)
+        }
+        session.handshakeJob?.cancel()
+        session.handshakeJob = null
+        session.handshakeCompleted = false
+        session.readerJob?.cancel()
+        session.readerJob = null
+        runCatching { session.socket.close() }
 
-        val currentSocket = activeSocket
-        activeSocket = null
-        dataOut = null
-        runCatching { currentSocket?.close() }
+        // Only abort incoming transfers originating from this peer
+        val peerTransferIds = incomingTransfers.values
+            .filter { it.senderId == address }
+            .map { it.id }
+        peerTransferIds.forEach {
+            abortIncomingTransfer(it)
+            clearProgress(it)
+        }
 
-        val incomingKeys = incomingTransfers.keys.toList()
-        incomingKeys.forEach { abortIncomingTransfer(it) }
-        _transferProgress.value = emptyMap()
-
+        // Only fail pending ACKs belonging to this peer
         val iterator = pendingAcks.entries.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
-            entry.value.deferred.complete(false)
-            iterator.remove()
+            if (entry.value.peerAddress == address) {
+                entry.value.deferred.complete(false)
+                iterator.remove()
+            }
         }
 
+        publishSessionStatus(
+            fallbackState = nextState ?: PeerConnectionState.DISCONNECTED,
+            message = message ?: "${session.peer.name} disconnected."
+        )
+    }
+
+    private fun resolveSession(peerIdOrAddress: String): PeerSession? {
+        sessions[peerIdOrAddress]?.let { return it }
+        val mappedAddr = nodeToAddress[peerIdOrAddress]
+        if (mappedAddr != null) {
+            sessions[mappedAddr]?.let { return it }
+        }
+        return null
+    }
+
+    private fun primaryVerifiedSession(): PeerSession? =
+        sessions.values.firstOrNull { it.handshakeCompleted && it.socket.isConnected }
+
+    private fun currentVerifiedPeers(): List<DiscoveredPeer> =
+        sessions.values
+            .filter { it.handshakeCompleted }
+            .map { it.peer.copy(state = PeerConnectionState.CONNECTED) }
+            .sortedBy { it.name.lowercase() }
+
+    private fun connectedSummary(peers: List<DiscoveredPeer>): String = when (peers.size) {
+        0 -> "Ready. Listen or scan for nearby phones."
+        1 -> "Connected directly to ${peers.first().name}"
+        else -> "Connected to ${peers.size} peers"
+    }
+
+    private fun publishSessionStatus(
+        fallbackState: PeerConnectionState = PeerConnectionState.DISCONNECTED,
+        message: String? = null
+    ) {
+        val verified = currentVerifiedPeers()
+        val connectedAddrs = verified.map { it.address }.toSet()
         _status.update { current ->
             val updatedPeers = current.discoveredPeers.map { peer ->
-                if (peer.state == PeerConnectionState.CONNECTED) {
+                if (peer.address in connectedAddrs) {
+                    peer.copy(state = PeerConnectionState.CONNECTED)
+                } else if (peer.state == PeerConnectionState.CONNECTED) {
                     peer.copy(state = PeerConnectionState.AVAILABLE)
                 } else {
                     peer
                 }
             }
-            current.copy(
-                state = if (nextState == PeerConnectionState.DISCONNECTED && updatedPeers.isNotEmpty()) {
+            val nextState = when {
+                verified.isNotEmpty() -> PeerConnectionState.CONNECTED
+                connectJobs.values.any { it.isActive } -> PeerConnectionState.CONNECTING
+                fallbackState == PeerConnectionState.DISCONNECTED && updatedPeers.isNotEmpty() ->
                     PeerConnectionState.AVAILABLE
-                } else {
-                    nextState
-                },
-                connectedPeer = null,
+                else -> fallbackState
+            }
+            current.copy(
+                state = nextState,
+                connectedPeer = verified.firstOrNull(),
+                connectedPeers = verified,
                 discoveredPeers = updatedPeers,
-                statusMessage = message ?: current.statusMessage
+                statusMessage = message ?: connectedSummary(verified)
             )
         }
     }
@@ -1335,6 +1551,7 @@ class BluetoothRfcommTransport(
     companion object {
         private const val SERVICE_NAME = "CharcoalOfflineChat"
         private val SERVICE_UUID: UUID = UUID.fromString("7b6f2a30-4c91-4d2e-9a1f-8f4d9c2b10a1")
+        private const val MAX_CONCURRENT_PEERS = 7
 
         private const val FRAME_JSON = 0x01
         private const val FRAME_IMG_CHUNK = 0x02
@@ -1348,6 +1565,7 @@ class BluetoothRfcommTransport(
         private const val HANDSHAKE_TIMEOUT_MS = 5_000L
         private const val DISCOVERY_TIMEOUT_MS = 20_000L
 
+        private const val JSON_TYPE_MESH_ENVELOPE = "mesh_env"
         private const val JSON_TYPE_MESSAGE = "msg"
         private const val JSON_TYPE_ACK = "ack"
         private const val JSON_TYPE_REACTION = "reaction"

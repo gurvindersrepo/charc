@@ -2,6 +2,11 @@ package com.campus.charcoal
 
 import android.app.Application
 import com.campus.charcoal.data.local.CharcoalDatabase
+import com.campus.charcoal.data.mesh.MeshForwardingSink
+import com.campus.charcoal.data.mesh.MeshPayloadType
+import com.campus.charcoal.data.mesh.MeshRelayEngine
+import com.campus.charcoal.data.mesh.PeerTopologyTracker
+import com.campus.charcoal.data.mesh.RoomMeshRelayStore
 import com.campus.charcoal.data.repository.DemoMessengerRepository
 import com.campus.charcoal.data.repository.HybridMessengerRepository
 import com.campus.charcoal.data.repository.MessengerRepository
@@ -9,8 +14,18 @@ import com.campus.charcoal.data.repository.NetworkStatusRepository
 import com.campus.charcoal.data.repository.PreferencesRepository
 import com.campus.charcoal.data.storage.ImageStorageHelper
 import com.campus.charcoal.data.transport.BluetoothRfcommTransport
+import com.campus.charcoal.data.transport.IncomingPersistResult
+import com.campus.charcoal.data.transport.TransportMessage
+import com.campus.charcoal.data.transport.TransportReaction
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 class AppContainer(application: Application) {
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     val database: CharcoalDatabase = CharcoalDatabase.getInstance(application)
     val imageStorage: ImageStorageHelper = ImageStorageHelper(application)
     val preferencesRepository: PreferencesRepository = PreferencesRepository(application)
@@ -25,6 +40,116 @@ class AppContainer(application: Application) {
         imageStorage = imageStorage
     )
     val messengerRepository: MessengerRepository = hybridMessengerRepository
+
+    val peerTopologyTracker: PeerTopologyTracker = PeerTopologyTracker(
+        localNodeId = preferencesRepository.localNodeId.value
+    )
+    val meshRelayStore: RoomMeshRelayStore = RoomMeshRelayStore(database.meshRelayDao())
+    val meshRelayEngine: MeshRelayEngine = MeshRelayEngine(
+        localNodeId = preferencesRepository.localNodeId.value,
+        topology = peerTopologyTracker,
+        store = meshRelayStore,
+        sink = object : MeshForwardingSink {
+            override suspend fun sendEnvelopeToPeer(
+                peerNodeId: String,
+                envelope: com.campus.charcoal.data.mesh.MeshEnvelope
+            ): Boolean = offlineTransport.sendEnvelopeToPeer(peerNodeId, envelope)
+        },
+        isRelayEnabled = { preferencesRepository.settings.value.relayMessagesEnabled },
+        localDisplayName = {
+            preferencesRepository.userProfile.value.displayName.ifBlank { "Charcoal peer" }
+        },
+        onDeliverLocal = { envelope ->
+            when (envelope.payloadType) {
+                MeshPayloadType.TEXT -> {
+                    val json = runCatching { JSONObject(envelope.payloadJson) }.getOrNull()
+                        ?: return@MeshRelayEngine IncomingPersistResult.FAILED
+                    val text = json.optString("text").takeIf { it.isNotBlank() }
+                        ?: return@MeshRelayEngine IncomingPersistResult.FAILED
+                    hybridMessengerRepository.persistIncomingAndConfirm(
+                        TransportMessage(
+                            id = envelope.messageId,
+                            senderId = envelope.originPeerId,
+                            senderName = envelope.originDisplayName.ifBlank { envelope.originPeerId },
+                            text = text,
+                            timestampMillis = envelope.createdAtMillis,
+                            replyToMessageId = json.optString("replyToId").takeIf { it.isNotBlank() },
+                            replyToSenderName = json.optString("replyToSender").takeIf { it.isNotBlank() },
+                            replyToPreviewText = json.optString("replyToPreview").takeIf { it.isNotBlank() },
+                            replyToIsImage = json.optBoolean("replyToIsImage", false)
+                        )
+                    )
+                }
+                MeshPayloadType.REACTION -> {
+                    val json = runCatching { JSONObject(envelope.payloadJson) }.getOrNull()
+                        ?: return@MeshRelayEngine IncomingPersistResult.FAILED
+                    val targetMessageId = json.optString("messageId").takeIf { it.isNotBlank() }
+                        ?: return@MeshRelayEngine IncomingPersistResult.FAILED
+                    hybridMessengerRepository.persistIncomingReaction(
+                        TransportReaction(
+                            messageId = targetMessageId,
+                            senderId = envelope.originPeerId,
+                            emoji = json.optString("emoji"),
+                            timestampMillis = envelope.createdAtMillis,
+                            eventId = envelope.messageId
+                        )
+                    )
+                }
+                else -> IncomingPersistResult.PERSISTED
+            }
+        },
+        onDestinationAckReceived = { originalMessageId, _ ->
+            hybridMessengerRepository.markMeshMessageDelivered(originalMessageId)
+        }
+    )
+
+    init {
+        hybridMessengerRepository.attachMeshRelayEngine(meshRelayEngine)
+        offlineTransport.setLocalNodeIdProvider { preferencesRepository.localNodeId.value }
+        offlineTransport.setRelayEnabledProvider { preferencesRepository.settings.value.relayMessagesEnabled }
+        offlineTransport.setIncomingMeshEnvelopeHandler { envelope, fromPeerNodeId ->
+            meshRelayEngine.handleIncomingEnvelope(envelope, fromPeerNodeId)
+        }
+        offlineTransport.setOnPeerVerifiedHandler { nodeId, address, displayName, relayCapable ->
+            peerTopologyTracker.onDirectPeerConnected(
+                nodeId = nodeId,
+                displayName = displayName,
+                address = address,
+                relayCapable = relayCapable
+            )
+            meshRelayEngine.onPeerConnected(nodeId)
+            meshRelayEngine.broadcastTopologyAnnouncement()
+        }
+
+        appScope.launch {
+            meshRelayEngine.reconcileOnStartup()
+        }
+        appScope.launch {
+            preferencesRepository.settings.collect { settings ->
+                peerTopologyTracker.setRelayEnabled(settings.relayMessagesEnabled)
+            }
+        }
+        appScope.launch {
+            offlineTransport.observeConnectionState().collect { status ->
+                val connectedAddresses = status.connectedPeers.map { it.address }.toSet()
+                val snapshot = peerTopologyTracker.snapshot()
+                snapshot.connectedPeers.forEach { peer ->
+                    if (peer.address != null && peer.address !in connectedAddresses) {
+                        peerTopologyTracker.onDirectPeerDisconnected(peer.nodeId)
+                    }
+                }
+                status.discoveredPeers.forEach { discovered ->
+                    if (discovered.address !in connectedAddresses) {
+                        peerTopologyTracker.onDeviceDiscovered(
+                            nodeId = discovered.id,
+                            displayName = discovered.name,
+                            address = discovered.address
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 class CharcoalApplication : Application() {

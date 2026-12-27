@@ -69,13 +69,15 @@ class CharcoalConnectionService : Service() {
         if (observerJob?.isActive != true) {
             observerJob = serviceScope.launch {
                 transport.observeConnectionState().collectLatest { status ->
-                    val text = when (status.state) {
-                        PeerConnectionState.CONNECTED ->
+                    val text = when {
+                        status.connectedPeers.size > 1 ->
+                            "Connected to ${status.connectedPeers.size} peers · Mesh relay active"
+                        status.state == PeerConnectionState.CONNECTED ->
                             "Connected to ${status.connectedPeer?.name ?: "peer"}"
-                        PeerConnectionState.CONNECTING -> "Connecting to peer…"
-                        PeerConnectionState.SEARCHING -> "Scanning for nearby devices…"
+                        status.state == PeerConnectionState.CONNECTING -> "Connecting to peer…"
+                        status.state == PeerConnectionState.SEARCHING -> "Scanning for nearby devices…"
                         else -> if (status.isListening) {
-                            "Listening for nearby Charcoal peer"
+                            "Listening for nearby Charcoal peers"
                         } else if (!status.bluetoothEnabled) {
                             "Bluetooth turned off"
                         } else {

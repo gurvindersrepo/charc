@@ -15,6 +15,10 @@ import com.campus.charcoal.data.local.entity.DeletedConversationEntity
 import com.campus.charcoal.data.local.entity.MessageEntity
 import com.campus.charcoal.data.local.entity.OutboxEventEntity
 import com.campus.charcoal.data.local.entity.ReactionEntity
+import com.campus.charcoal.data.mesh.MeshDeliveryState
+import com.campus.charcoal.data.mesh.MeshJson
+import com.campus.charcoal.data.mesh.MeshPayloadType
+import com.campus.charcoal.data.mesh.MeshRelayEngine
 import com.campus.charcoal.data.storage.ImageStorageHelper
 import com.campus.charcoal.data.transport.DiscoveredPeer
 import com.campus.charcoal.data.transport.IncomingPersistResult
@@ -99,6 +103,74 @@ class HybridMessengerRepository(
 
     @Volatile
     private var activeConversationId: String? = null
+
+    @Volatile
+    private var meshRelayEngine: MeshRelayEngine? = null
+
+    fun attachMeshRelayEngine(engine: MeshRelayEngine) {
+        meshRelayEngine = engine
+    }
+
+    suspend fun getOrCreateRelayedConversationId(
+        nodeId: String,
+        displayName: String,
+        hopDistance: Int
+    ): String = withContext(ioDispatcher) {
+        val peer = DiscoveredPeer(
+            id = nodeId,
+            name = displayName.ifBlank { nodeId },
+            address = nodeId,
+            state = PeerConnectionState.AVAILABLE
+        )
+        val contactId = liveContactIdFor(nodeId)
+        val conversationId = liveConversationIdFor(nodeId)
+        deletedConversationDao.delete(conversationId)
+        val existingContact = contactDao.getById(contactId)
+        contactDao.upsert(
+            ContactEntity(
+                id = contactId,
+                displayName = peer.name,
+                handle = nodeId,
+                department = "Mesh peer ($hopDistance hops)",
+                locationHint = "Via relay",
+                connectionState = ConnectionState.RELAYED.name,
+                lastSeenLabel = "Via relay ($hopDistance hops)",
+                avatarColorIndex = kotlin.math.abs(nodeId.hashCode()) % 8,
+                hopCount = hopDistance,
+                isTrusted = true,
+                avatarLocalPath = existingContact?.avatarLocalPath,
+                avatarSha256 = existingContact?.avatarSha256
+            )
+        )
+        if (conversationDao.getById(conversationId) == null) {
+            conversationDao.upsert(
+                ConversationEntity(
+                    id = conversationId,
+                    contactId = contactId,
+                    lastMessagePreview = "Reachable via relay ($hopDistance hops)",
+                    lastMessageTimestamp = System.currentTimeMillis(),
+                    unreadCount = 0,
+                    isLastMessageFromMe = false,
+                    lastMessageStatus = MessageStatus.SENT.name,
+                    isPinned = false,
+                    pinnedAtMillis = null
+                )
+            )
+        }
+        conversationId
+    }
+
+    suspend fun markMeshMessageDelivered(messageId: String) = withContext(ioDispatcher) {
+        val entity = messageDao.getById(messageId) ?: return@withContext
+        outboxDao.updateStatus(messageId, OUTBOX_ACKED, null, System.currentTimeMillis())
+        updateMessageAndPreviewStatus(
+            conversationId = entity.conversationId,
+            messageId = messageId,
+            expectedTimestamp = entity.timestampMillis,
+            status = MessageStatus.DELIVERED,
+            errorReason = null
+        )
+    }
 
     private val _reconnectedFailedCount = MutableStateFlow(0)
     val reconnectedFailedCount: StateFlow<Int> = _reconnectedFailedCount.asStateFlow()
@@ -888,6 +960,86 @@ class HybridMessengerRepository(
         entity: MessageEntity,
         senderName: String
     ) {
+        val targetHandle = conversationDao.getById(conversationId)
+            ?.let { contactDao.getById(it.contactId)?.handle }
+            .orEmpty()
+        val relay = meshRelayEngine
+        if (targetHandle.startsWith("node-") && relay != null) {
+            outboxDao.markRetryAttempt(entity.id, OUTBOX_SENDING, null, System.currentTimeMillis())
+            updateMessageAndPreviewStatus(
+                conversationId = conversationId,
+                messageId = entity.id,
+                expectedTimestamp = entity.timestampMillis,
+                status = MessageStatus.SENDING,
+                errorReason = null
+            )
+            val payload = buildString {
+                append("{\"text\":")
+                append(MeshJson.quote(entity.text))
+                if (!entity.replyToMessageId.isNullOrBlank()) {
+                    append(",\"replyToId\":").append(MeshJson.quote(entity.replyToMessageId))
+                    append(",\"replyToSender\":").append(MeshJson.quote(entity.replyToSenderName.orEmpty()))
+                    append(",\"replyToPreview\":").append(MeshJson.quote(entity.replyToPreviewText.orEmpty()))
+                    append(",\"replyToIsImage\":").append(entity.replyToIsImage)
+                }
+                append('}')
+            }
+            val outcome = relay.originateEnvelope(
+                messageId = entity.id,
+                destinationPeerId = targetHandle,
+                payloadType = MeshPayloadType.TEXT,
+                payloadJson = payload
+            )
+            val currentStatus = messageDao.getById(entity.id)?.status
+            if (currentStatus == MessageStatus.DELIVERED.name) {
+                return // End-to-end ACK already arrived synchronously
+            }
+            when (outcome.deliveryState) {
+                MeshDeliveryState.FORWARDED_TO_RELAY -> {
+                    outboxDao.updateStatus(entity.id, OUTBOX_SENDING, null, System.currentTimeMillis())
+                    updateMessageAndPreviewStatus(
+                        conversationId = conversationId,
+                        messageId = entity.id,
+                        expectedTimestamp = entity.timestampMillis,
+                        status = MessageStatus.SENT,
+                        errorReason = null
+                    )
+                }
+                MeshDeliveryState.ACCEPTED_LOCAL -> {
+                    outboxDao.updateStatus(entity.id, OUTBOX_QUEUED, outcome.reason, System.currentTimeMillis())
+                    updateMessageAndPreviewStatus(
+                        conversationId = conversationId,
+                        messageId = entity.id,
+                        expectedTimestamp = entity.timestampMillis,
+                        status = MessageStatus.PENDING,
+                        errorReason = outcome.reason ?: "Queued for relay"
+                    )
+                }
+                MeshDeliveryState.ACKNOWLEDGED_BY_DESTINATION,
+                MeshDeliveryState.REACHED_DESTINATION -> {
+                    outboxDao.updateStatus(entity.id, OUTBOX_ACKED, null, System.currentTimeMillis())
+                    updateMessageAndPreviewStatus(
+                        conversationId = conversationId,
+                        messageId = entity.id,
+                        expectedTimestamp = entity.timestampMillis,
+                        status = MessageStatus.DELIVERED,
+                        errorReason = null
+                    )
+                }
+                else -> {
+                    outboxDao.updateStatus(entity.id, OUTBOX_FAILED, outcome.reason ?: "Relay failed", System.currentTimeMillis())
+                    updateMessageAndPreviewStatus(
+                        conversationId = conversationId,
+                        messageId = entity.id,
+                        expectedTimestamp = entity.timestampMillis,
+                        status = MessageStatus.FAILED,
+                        errorReason = outcome.reason ?: "Relay failed"
+                    )
+                }
+            }
+            return
+        }
+
         outboxDao.markRetryAttempt(entity.id, OUTBOX_SENDING, null, System.currentTimeMillis())
         updateMessageAndPreviewStatus(
             conversationId = conversationId,
