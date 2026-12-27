@@ -1213,7 +1213,7 @@ class BluetoothRfcommTransport(
         onLocalSent: suspend (String) -> Unit
     ): SendResult {
         val session = resolveSession(peerNodeIdOrAddress)
-            ?: return SendResult.Failed(image.id, "Group member not directly connected")
+            ?: return SendResult.Failed(image.id, "Peer not directly connected (media requires direct link)")
         return streamBinaryImageToSession(
             session = session,
             image = image,

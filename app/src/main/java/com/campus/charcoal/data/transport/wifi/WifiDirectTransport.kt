@@ -5,7 +5,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.net.NetworkInfo
 import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
@@ -200,16 +199,34 @@ class WifiDirectTransport(
                 }
 
                 WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
-                    @Suppress("DEPRECATION")
-                    val netInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra(WifiP2pManager.EXTRA_NETWORK_INFO, NetworkInfo::class.java)
+                    val p2pInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_INFO, WifiP2pInfo::class.java)
                     } else {
-                        intent.getParcelableExtra(WifiP2pManager.EXTRA_NETWORK_INFO)
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_INFO)
                     }
-                    if (netInfo?.isConnected == true) {
-                        mgr.requestConnectionInfo(ch) { info -> handleConnectionInfo(info) }
-                    } else {
-                        closeTcpLayer("Wi-Fi Direct disconnected")
+                    when {
+                        p2pInfo != null && p2pInfo.groupFormed -> {
+                            mgr.requestConnectionInfo(ch) { info ->
+                                if (info != null && info.groupFormed) {
+                                    handleConnectionInfo(info)
+                                } else {
+                                    handleConnectionInfo(p2pInfo)
+                                }
+                            }
+                        }
+                        p2pInfo != null && !p2pInfo.groupFormed -> {
+                            closeTcpLayer("Wi-Fi Direct disconnected")
+                        }
+                        else -> {
+                            mgr.requestConnectionInfo(ch) { info ->
+                                if (info != null && info.groupFormed) {
+                                    handleConnectionInfo(info)
+                                } else {
+                                    closeTcpLayer("Wi-Fi Direct disconnected")
+                                }
+                            }
+                        }
                     }
                 }
             }

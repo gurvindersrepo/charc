@@ -17,7 +17,7 @@
 | MSG-05 | Duplicate message prevention across transports & retries | Unit | PASS (unit) | Covered by `ReliabilityUnitTest` + `MeshNetworkingUnitTest` |
 | MSG-06 | Monotonic message ordering within a conversation | Unit | PASS (unit) | Covered by `ReliabilityUnitTest` |
 | MSG-07 | Reply metadata persistence & display | Unit + Device | PENDING DEVICE | Passed in text, image, audio, group payloads |
-| MSG-08 | Reaction toggle, ACK, stale-event protection | Unit + Device | PENDING DEVICE | BUG-011 fixed; canonical key resolved |
+| MSG-08 | Reaction toggle, ACK, stale-event protection (BT + Wi-Fi Direct) | Unit + Device | AUTOMATED TEST PASSED · DEVICE TEST PENDING | BUG-011 & BUG-015 fixed via `CompositeMeshSink` |
 | MSG-09 | Retry failed text / image / audio message after connection loss | Unit + Device | PENDING DEVICE | BUG-003 fixed; `AUDIO` now retries via media pipeline |
 
 ## 2. Bluetooth RFCOMM
@@ -39,7 +39,7 @@
 | WIFI-02 | Private chat routing via Wi-Fi Direct | Unit + Device | FAIL (BUG-002) | BT observer evicts Wi-Fi peers from topology tracker |
 | WIFI-03 | Group messaging over Wi-Fi Direct | Device | FAIL (BUG-002) | Depends on topology tracker keeping Wi-Fi peers |
 | WIFI-04 | Persistent `nodeId` ↔ BT MAC mapping across disconnects | Unit + Device | PENDING DEVICE | Stored in `PreferencesRepository` |
-| WIFI-05 | Disconnect & reconnect cleanup (sockets, streams, temp files) | Unit + Device | FAIL (BUG-009, BUG-012) | `closeSession` leaks active incoming transfer streams |
+| WIFI-05 | Disconnect & reconnect cleanup (sockets, streams, temp files) | Unit + Device | DEVICE TEST PENDING | BUG-009, BUG-012, BUG-017 fixed (zero `NetworkInfo` warnings) |
 | WIFI-06 | BT / Wi-Fi Direct transport interaction & fallback | Unit + Device | FAIL (BUG-002, BUG-006) | BT disconnect marks Wi-Fi peers `OFFLINE` |
 
 ## 4. Mesh Relay
@@ -47,7 +47,7 @@
 | ID | Test Case | Verification Type | Status | Notes |
 |---|---|---|---|---|
 | MESH-01 | A → B → C multi-hop text delivery | Unit + Device | PASS (unit) | `MeshNetworkingUnitTest` passing; device check pending |
-| MESH-02 | Store-and-forward when intermediate peer is offline | Unit + Device | PASS (unit) | BUG-008 fixed + regression tested; device check pending |
+| MESH-02 | Store-and-forward when intermediate peer is offline / retry budget | Unit + Device | AUTOMATED TEST PASSED · DEVICE TEST PENDING | BUG-008 & BUG-014 fixed + regression tested |
 | MESH-03 | Duplicate suppression & loop/cycle prevention | Unit | PASS (unit) | `MeshNetworkingUnitTest` passing |
 | MESH-04 | Broadcast `NODE_ANNOUNCE` not queued forever | Unit | PASS (unit) | BUG-007 fixed + regression tested |
 | MESH-05 | End-to-end ACK propagation | Unit + Device | PASS (unit) | BUG-001 fixed + regression tested; device check pending |
@@ -57,8 +57,8 @@
 
 | ID | Test Case | Verification Type | Status | Notes |
 |---|---|---|---|---|
-| MED-01 | Image sending and receiving (BT & Wi-Fi Direct) | Device | FAIL (BUG-004, BUG-009) | Wrong-peer fallback & missing cancel/handshake check |
-| MED-02 | Audio sending and receiving (BT & Wi-Fi Direct) | Device | FAIL (BUG-003, BUG-004) | Retry sends `"Voice message"` text instead of file |
+| MED-01 | Image sending and receiving (BT & Wi-Fi Direct; direct link only) | Device | DEVICE TEST PENDING | BUG-004, BUG-009, BUG-016 error text fixed; multi-hop media not supported |
+| MED-02 | Audio sending and receiving (BT & Wi-Fi Direct; direct link only) | Device | DEVICE TEST PENDING | BUG-003, BUG-004, BUG-016 error text fixed; multi-hop media not supported |
 | MED-03 | MIME type and file extension correctness (`.jpg` / `.m4a`) | Unit + Device | NOT RUN | `Stage9FixesUnitTest` covers extension helper |
 | MED-04 | Media metadata and duration persistence | Unit + Device | PENDING DEVICE | `audioDurationMs` in Room v8 |
 | MED-05 | SHA-256 hash verification on commit | Unit + Device | PENDING DEVICE | `ImageStorageHelper.verifyAndCommitTempFile` |

@@ -124,8 +124,44 @@
 ### BUG-013 — Cold-start notification deep link races with `SplashScreen` navigation
 - **Affected feature:** Notification Deep Links
 - **Severity:** Medium
-- **Status:** FIXED (device-pending)
+- **Status:** DEVICE TEST PENDING (FIXED IN CODE)
 - **File:** `app/src/main/java/com/campus/charcoal/ui/navigation/CharcoalNavHost.kt`
 - **Root cause:** `LaunchedEffect(deepLinkConversationId)` navigates immediately on cold start while the start destination is still `Routes.SPLASH`. `SplashScreen`'s `onFinished` timer then fires and navigates away.
 - **Expected:** Defer deep-link navigation until after splash finishes, or route directly to `CONVERSATIONS` + `chat(id)`.
 - **Verification:** Real-device cold-start notification tap test.
+
+### BUG-014 — Intermediate mesh relay handoffs exhaust destination delivery retry budget
+- **Affected feature:** Mesh Relay / Store-and-forward / Retry Budget
+- **Severity:** High
+- **Status:** AUTOMATED TEST PASSED · DEVICE TEST PENDING
+- **File:** `app/src/main/java/com/campus/charcoal/data/mesh/MeshRelayEngine.kt`
+- **Root cause:** `originateEnvelope()` incremented `forwardAttempts` even when queuing offline with zero peers, `forwardEnvelope()` initialized `forwardAttempts = 1` on intermediate handoffs, and `onPeerConnected()` incremented `forwardAttempts` for every intermediate relay handoff. Because `MeshRelayDao.getQueuedForForwarding(maxAttempts)` filters on `forwardAttempts < 5`, a message could hit the retry cap and become permanently stuck before the actual destination ever connected.
+- **Fix:** Only increment `forwardAttempts` on direct destination handoffs or failed send attempts; track per-message intermediate relay handoffs in an in-memory bounded map (`MAX_RELAY_HANDOFFS_PER_MESSAGE = 16`) to prevent duplicate re-sends and unbounded fanout without consuming the destination retry budget. No Room schema change required.
+- **Verification:** `StabilizationRegressionTest.bug014_repeatedRelayHandoffs_doNotExhaustDestinationDeliveryBudget`, `StabilizationRegressionTest.bug014_queuedMessagePersistsAcrossRestart_andDeliversOnReconnect`.
+
+### BUG-015 — Reaction updates sent only over Bluetooth RFCOMM (not Wi-Fi Direct)
+- **Affected feature:** Reactions / Wi-Fi Direct / Cross-transport routing
+- **Severity:** High
+- **Status:** AUTOMATED TEST PASSED · DEVICE TEST PENDING
+- **Files:** `app/src/main/java/com/campus/charcoal/data/repository/HybridMessengerRepository.kt`
+- **Root cause:** Both `toggleReaction()` and `flushPendingOutboxForPeer(EVENT_REACTION)` called `transport.sendReaction()` directly, which only uses Bluetooth RFCOMM's `primaryVerifiedSession()`. In addition, `markMeshMessageDelivered()` returned early when `messageDao.getById(messageId)` was `null`, so `END_TO_END_ACK` for outbox-only `REACTION` events (`rx-...`) never marked `outbox_events` as `ACKNOWLEDGED`.
+- **Fix:** Added `dispatchReaction()` to route reactions through `MeshRelayEngine` + `CompositeMeshSink` (Wi-Fi Direct preferred, Bluetooth RFCOMM fallback, no duplicate send) whenever a stable `nodeId` is known, falling back to legacy `transport.sendReaction()` only for unmapped BT peers. Updated `markMeshMessageDelivered()` to also mark outbox-only events as `ACKNOWLEDGED`.
+- **Verification:** `StabilizationRegressionTest.bug015_compositeReactionRouting_prefersWifiWithoutDuplicate_andFallsBackToBt`, `StabilizationRegressionTest.bug015_reactionDuplicateSuppression_andReconnectFlush`.
+
+### BUG-016 — Multi-hop media relay not supported (documented limitation + error text fix)
+- **Affected feature:** Image & Audio Messaging / Multi-hop Mesh
+- **Severity:** Medium (Known Limitation)
+- **Status:** FIXED IN CODE (accurate status/error) · BLOCKED (multi-hop binary relay deferred)
+- **File:** `app/src/main/java/com/campus/charcoal/data/transport/BluetoothRfcommTransport.kt`
+- **Root cause:** Binary image and audio transfers stream directly over RFCOMM/TCP chunks and are not carried inside `MeshEnvelope`. Attempting full multi-hop binary store-and-forward inside SQLite/Room would require major protocol and storage-quota architecture changes outside stabilization scope. Previously, private chats failing due to no direct link reported the misleading message `"Group member not directly connected"`.
+- **Fix:** Kept existing honest `FAILED` status (never falsely marked `DELIVERED`) and updated the error message to `"Peer not directly connected (media requires direct link)"`. Group media already accurately reports `"Group members not directly connected (multi-hop media relay not yet supported)"`.
+- **Verification:** Code inspection + `assembleDebug` + unit suite passed. Multi-hop binary media relay remains intentionally out of scope for stabilization.
+
+### BUG-017 — Deprecated `NetworkInfo` / `EXTRA_NETWORK_INFO` in Wi-Fi Direct receiver
+- **Affected feature:** Wi-Fi Direct Connectivity API Compatibility
+- **Severity:** Medium
+- **Status:** FIXED IN CODE · DEVICE TEST PENDING
+- **File:** `app/src/main/java/com/campus/charcoal/data/transport/wifi/WifiDirectTransport.kt`
+- **Root cause:** `WIFI_P2P_CONNECTION_CHANGED_ACTION` read deprecated `NetworkInfo` via `EXTRA_NETWORK_INFO` and checked `netInfo?.isConnected`.
+- **Fix:** Removed `NetworkInfo` import and switched to `WifiP2pManager.EXTRA_WIFI_P2P_INFO` (`WifiP2pInfo.groupFormed`), falling back to `requestConnectionInfo()` if the extra is absent. Compiles cleanly against API 26–36 with zero Kotlin warnings.
+- **Verification:** `assembleDebug` (zero Kotlin compiler warnings) + `WifiDirectUnitTest` (6/6 passed); physical device connect/disconnect/reconnect verification still pending.

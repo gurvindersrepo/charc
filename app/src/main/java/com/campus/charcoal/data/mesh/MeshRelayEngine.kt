@@ -131,6 +131,14 @@ class MeshRelayEngine(
         }
     )
 
+    // Tracks which intermediate relay peers have already received a given queued messageId
+    // so re-flushing does not duplicate-send to the same relay or burn the destination retry budget.
+    private val relayedToPeersByMessage = object : LinkedHashMap<String, MutableSet<String>>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MutableSet<String>>?): Boolean {
+            return size > MAX_SEEN_CACHE_SIZE
+        }
+    }
+
     suspend fun handleIncomingEnvelope(
         envelope: MeshEnvelope,
         fromPeerNodeId: String
@@ -314,6 +322,9 @@ class MeshRelayEngine(
         for (peerId in candidates) {
             if (sink.sendEnvelopeToPeer(peerId, envelope)) {
                 deliveredTo.add(peerId)
+                if (peerId != destinationPeerId) {
+                    recordRelayHandoff(messageId, peerId)
+                }
                 // If destination is directly connected, stop after direct send
                 if (peerId == destinationPeerId) break
             }
@@ -322,13 +333,21 @@ class MeshRelayEngine(
         val outcome = if (deliveredTo.isNotEmpty()) {
             // Never downgrade DELIVERED back to FORWARDED if the end-to-end ACK arrived synchronously
             val currentStatus = store.getRecord(messageId)?.status
+            val reachedDestDirectly = destinationPeerId in deliveredTo
             if (currentStatus != MeshRelayRecordStatus.DELIVERED) {
-                store.updateStatus(messageId, MeshRelayRecordStatus.FORWARDED, clock(), incrementAttempt = true)
+                store.updateStatus(
+                    messageId,
+                    if (reachedDestDirectly) MeshRelayRecordStatus.FORWARDED else MeshRelayRecordStatus.QUEUED,
+                    clock(),
+                    // Only count direct destination handoffs against the delivery retry budget
+                    incrementAttempt = reachedDestDirectly
+                )
             }
             // Note: FORWARDED_TO_RELAY is intentionally distinct from ACKNOWLEDGED_BY_DESTINATION
             MeshReceiveOutcome(messageId, MeshDeliveryState.FORWARDED_TO_RELAY, deliveredTo)
         } else {
-            store.updateStatus(messageId, MeshRelayRecordStatus.QUEUED, clock(), incrementAttempt = true)
+            // Queuing offline is not a failed send attempt — preserve full delivery retry budget
+            store.updateStatus(messageId, MeshRelayRecordStatus.QUEUED, clock(), incrementAttempt = false)
             MeshReceiveOutcome(messageId, MeshDeliveryState.ACCEPTED_LOCAL, reason = "Queued for store-and-forward")
         }
         refreshPendingCount()
@@ -363,18 +382,23 @@ class MeshRelayEngine(
             val isRelayNeighbor = topology.getDirectRelayNeighbors().contains(connectedPeerNodeId)
             if (!isDirectDest && !isRelayNeighbor) continue
 
+            // Avoid duplicate intermediate relay handoffs to the same peer or unbounded relay fanout
+            if (!isDirectDest && hasRelayedTo(record.messageId, connectedPeerNodeId)) continue
+            if (!isDirectDest && relayHandoffCount(record.messageId) >= MAX_RELAY_HANDOFFS_PER_MESSAGE) continue
+
             val sent = sink.sendEnvelopeToPeer(connectedPeerNodeId, envelope)
             if (sent) {
-                // Only mark FORWARDED when handed directly to the destination; keep QUEUED
-                // when forwarded to an intermediate relay so it still flushes to destination later.
-                val nextStatus = if (isDirectDest) {
-                    MeshRelayRecordStatus.FORWARDED
+                if (isDirectDest) {
+                    // Direct destination delivery consumes the destination attempt budget and completes handoff
+                    store.updateStatus(record.messageId, MeshRelayRecordStatus.FORWARDED, clock(), incrementAttempt = true)
                 } else {
-                    MeshRelayRecordStatus.QUEUED
+                    // Intermediate relay handoff must NOT exhaust the destination delivery retry budget
+                    recordRelayHandoff(record.messageId, connectedPeerNodeId)
+                    store.updateStatus(record.messageId, MeshRelayRecordStatus.QUEUED, clock(), incrementAttempt = false)
                 }
-                store.updateStatus(record.messageId, nextStatus, clock(), incrementAttempt = true)
                 forwardedCount += 1
             } else {
+                // Failed send attempt consumes retry budget so broken links cannot loop infinitely
                 store.updateStatus(record.messageId, MeshRelayRecordStatus.QUEUED, clock(), incrementAttempt = true)
             }
         }
@@ -565,6 +589,9 @@ class MeshRelayEngine(
         for (peerId in candidates) {
             if (sink.sendEnvelopeToPeer(peerId, nextEnvelope)) {
                 forwardedTo.add(peerId)
+                if (peerId != nextEnvelope.destinationPeerId) {
+                    recordRelayHandoff(nextEnvelope.messageId, peerId)
+                }
                 if (peerId == nextEnvelope.destinationPeerId) break
             }
         }
@@ -589,7 +616,8 @@ class MeshRelayEngine(
                     lastSenderPeerId = fromPeerNodeId,
                     ttl = nextEnvelope.ttl,
                     hopCount = nextEnvelope.hopCount,
-                    forwardAttempts = if (forwardedTo.isNotEmpty()) 1 else 0,
+                    // Intermediate relay handoffs must not consume the destination delivery retry budget
+                    forwardAttempts = if (reachedDestDirectly) 1 else 0,
                     createdAtMillis = nextEnvelope.createdAtMillis,
                     updatedAtMillis = now
                 )
@@ -645,9 +673,27 @@ class MeshRelayEngine(
         }
     }
 
+    private fun recordRelayHandoff(messageId: String, peerNodeId: String) {
+        synchronized(relayedToPeersByMessage) {
+            val peers = relayedToPeersByMessage.getOrPut(messageId) { mutableSetOf() }
+            peers.add(peerNodeId)
+        }
+    }
+
+    private fun hasRelayedTo(messageId: String, peerNodeId: String): Boolean =
+        synchronized(relayedToPeersByMessage) {
+            relayedToPeersByMessage[messageId]?.contains(peerNodeId) == true
+        }
+
+    private fun relayHandoffCount(messageId: String): Int =
+        synchronized(relayedToPeersByMessage) {
+            relayedToPeersByMessage[messageId]?.size ?: 0
+        }
+
     companion object {
         const val BROADCAST_DESTINATION = "*"
         const val MAX_SEEN_CACHE_SIZE = 2_000
         const val DEFAULT_MAX_FORWARD_ATTEMPTS = 5
+        const val MAX_RELAY_HANDOFFS_PER_MESSAGE = 16
     }
 }

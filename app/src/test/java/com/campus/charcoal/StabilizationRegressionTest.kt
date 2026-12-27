@@ -171,4 +171,215 @@ class StabilizationRegressionTest {
         assertEquals(listOf("node-B", "node-C"), sentLog)
         assertEquals(MeshRelayRecordStatus.FORWARDED, store.getRecord("msg-store-fwd-1")?.status)
     }
+
+    @Test
+    fun bug014_repeatedRelayHandoffs_doNotExhaustDestinationDeliveryBudget() = runTest {
+        val topology = PeerTopologyTracker("node-A")
+        val store = InMemoryMeshRelayStore()
+        val sentTo = mutableListOf<String>()
+
+        val engine = MeshRelayEngine(
+            localNodeId = "node-A",
+            topology = topology,
+            store = store,
+            sink = object : MeshForwardingSink {
+                override suspend fun sendEnvelopeToPeer(peerNodeId: String, envelope: MeshEnvelope): Boolean {
+                    sentTo.add(peerNodeId)
+                    return true
+                }
+            },
+            maxForwardAttempts = 5
+        )
+
+        // Originate offline -> forwardAttempts stays 0
+        engine.originateEnvelope(
+            messageId = "msg-budget-1",
+            destinationPeerId = "node-Z",
+            payloadType = MeshPayloadType.TEXT,
+            payloadJson = """{"text":"Distant peer message"}"""
+        )
+        assertEquals(0, store.getRecord("msg-budget-1")?.forwardAttempts)
+
+        // Hand off to 6 distinct intermediate relays (more than maxForwardAttempts = 5)
+        for (i in 1..6) {
+            val relayId = "node-R$i"
+            topology.onDirectPeerConnected(relayId, "Relay $i", "addr-$i", relayCapable = true)
+            assertEquals(1, engine.onPeerConnected(relayId))
+        }
+        assertEquals(MeshRelayRecordStatus.QUEUED, store.getRecord("msg-budget-1")?.status)
+        assertEquals(
+            "Intermediate relay handoffs must not consume destination retry budget",
+            0,
+            store.getRecord("msg-budget-1")?.forwardAttempts
+        )
+
+        // Reconnecting an already-relayed peer must NOT duplicate-forward
+        assertEquals(0, engine.onPeerConnected("node-R1"))
+        assertEquals(6, sentTo.size)
+
+        // Destination finally connects -> STILL delivered cleanly!
+        topology.onDirectPeerConnected("node-Z", "Zoe", "addr-Z", relayCapable = true)
+        assertEquals(1, engine.onPeerConnected("node-Z"))
+        assertEquals("node-Z", sentTo.last())
+        assertEquals(MeshRelayRecordStatus.FORWARDED, store.getRecord("msg-budget-1")?.status)
+        assertEquals(1, store.getRecord("msg-budget-1")?.forwardAttempts)
+    }
+
+    @Test
+    fun bug014_queuedMessagePersistsAcrossRestart_andDeliversOnReconnect() = runTest {
+        val sharedStore = InMemoryMeshRelayStore()
+
+        // Session 1: originate while offline
+        val engine1 = MeshRelayEngine(
+            localNodeId = "node-A",
+            topology = PeerTopologyTracker("node-A"),
+            store = sharedStore,
+            sink = object : MeshForwardingSink {
+                override suspend fun sendEnvelopeToPeer(peerNodeId: String, envelope: MeshEnvelope) = false
+            }
+        )
+        engine1.originateEnvelope(
+            messageId = "msg-restart-1",
+            destinationPeerId = "node-C",
+            payloadType = MeshPayloadType.TEXT,
+            payloadJson = """{"text":"Survives restart"}"""
+        )
+        assertEquals(1, sharedStore.countPendingRelay())
+
+        // Session 2: fresh engine backed by the same persistent store
+        val topology2 = PeerTopologyTracker("node-A")
+        val delivered = mutableListOf<String>()
+        val engine2 = MeshRelayEngine(
+            localNodeId = "node-A",
+            topology = topology2,
+            store = sharedStore,
+            sink = object : MeshForwardingSink {
+                override suspend fun sendEnvelopeToPeer(peerNodeId: String, envelope: MeshEnvelope): Boolean {
+                    delivered.add("$peerNodeId:${envelope.messageId}")
+                    return true
+                }
+            }
+        )
+        engine2.reconcileOnStartup()
+        assertEquals(1, topology2.snapshot().pendingRelayCount)
+
+        topology2.onDirectPeerConnected("node-C", "Carol", "addr-C", relayCapable = true)
+        assertEquals(1, engine2.onPeerConnected("node-C"))
+        assertEquals(listOf("node-C:msg-restart-1"), delivered)
+        assertEquals(MeshRelayRecordStatus.FORWARDED, sharedStore.getRecord("msg-restart-1")?.status)
+    }
+
+    @Test
+    fun bug015_compositeReactionRouting_prefersWifiWithoutDuplicate_andFallsBackToBt() = runTest {
+        var wifiConnected = false
+        val wifiSent = mutableListOf<MeshEnvelope>()
+        val btSent = mutableListOf<MeshEnvelope>()
+
+        val topology = PeerTopologyTracker("node-A")
+        topology.onDirectPeerConnected("node-B", "Bob", "wifi:node-B", relayCapable = true)
+
+        val sink = com.campus.charcoal.data.transport.wifi.CompositeMeshSink(
+            isWifiConnected = { wifiConnected && it == "node-B" },
+            sendOverWifi = { _, env ->
+                wifiSent.add(env)
+                true
+            },
+            sendOverBluetooth = { _, env ->
+                btSent.add(env)
+                true
+            }
+        )
+
+        val engine = MeshRelayEngine(
+            localNodeId = "node-A",
+            topology = topology,
+            store = InMemoryMeshRelayStore(),
+            sink = sink
+        )
+
+        // 1. Bluetooth only
+        wifiConnected = false
+        engine.originateEnvelope(
+            messageId = "rx-bt-1",
+            destinationPeerId = "node-B",
+            payloadType = MeshPayloadType.REACTION,
+            payloadJson = """{"messageId":"m1","emoji":"👍"}"""
+        )
+        assertEquals(0, wifiSent.size)
+        assertEquals(1, btSent.size)
+
+        // 2. Both Wi-Fi Direct and Bluetooth available -> Wi-Fi Direct ONLY (no duplicate)
+        wifiConnected = true
+        engine.originateEnvelope(
+            messageId = "rx-both-1",
+            destinationPeerId = "node-B",
+            payloadType = MeshPayloadType.REACTION,
+            payloadJson = """{"messageId":"m1","emoji":"🔥"}"""
+        )
+        assertEquals(1, wifiSent.size)
+        assertEquals(1, btSent.size) // Unchanged — no duplicate on BT
+    }
+
+    @Test
+    fun bug015_reactionDuplicateSuppression_andReconnectFlush() = runTest {
+        val topologySender = PeerTopologyTracker("node-A")
+        val storeSender = InMemoryMeshRelayStore()
+        val deliveredReactions = mutableListOf<MeshEnvelope>()
+        val acksSent = mutableListOf<MeshEnvelope>()
+
+        val receiver = MeshRelayEngine(
+            localNodeId = "node-B",
+            topology = PeerTopologyTracker("node-B").apply {
+                onDirectPeerConnected("node-A", "Alice", "wifi:node-A", relayCapable = true)
+            },
+            store = InMemoryMeshRelayStore(),
+            sink = object : MeshForwardingSink {
+                override suspend fun sendEnvelopeToPeer(peerNodeId: String, envelope: MeshEnvelope): Boolean {
+                    acksSent.add(envelope)
+                    return true
+                }
+            },
+            onDeliverLocal = { env ->
+                deliveredReactions.add(env)
+                IncomingPersistResult.PERSISTED
+            }
+        )
+
+        val sender = MeshRelayEngine(
+            localNodeId = "node-A",
+            topology = topologySender,
+            store = storeSender,
+            sink = object : MeshForwardingSink {
+                override suspend fun sendEnvelopeToPeer(peerNodeId: String, envelope: MeshEnvelope): Boolean {
+                    receiver.handleIncomingEnvelope(envelope, fromPeerNodeId = "node-A")
+                    return true
+                }
+            }
+        )
+
+        // Queue offline
+        val offlineOutcome = sender.originateEnvelope(
+            messageId = "rx-offline-1",
+            destinationPeerId = "node-B",
+            payloadType = MeshPayloadType.REACTION,
+            payloadJson = """{"messageId":"m42","emoji":"❤️"}"""
+        )
+        assertEquals(MeshDeliveryState.ACCEPTED_LOCAL, offlineOutcome.deliveryState)
+        assertTrue(deliveredReactions.isEmpty())
+
+        // Reconnect -> flushed and delivered once
+        topologySender.onDirectPeerConnected("node-B", "Bob", "wifi:node-B", relayCapable = true)
+        assertEquals(1, sender.onPeerConnected("node-B"))
+        assertEquals(1, deliveredReactions.size)
+        assertEquals(MeshPayloadType.REACTION, deliveredReactions.single().payloadType)
+
+        // Re-deliver same envelope -> suppressed as duplicate, still re-ACKs
+        val dupOutcome = receiver.handleIncomingEnvelope(
+            deliveredReactions.single(),
+            fromPeerNodeId = "node-A"
+        )
+        assertEquals(MeshDeliveryState.FAILED, dupOutcome.deliveryState)
+        assertEquals(1, deliveredReactions.size)
+        assertEquals(2, acksSent.size)
+    }
 }

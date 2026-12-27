@@ -257,7 +257,12 @@ class HybridMessengerRepository(
             markGroupRecipientDelivered(parsedGroup.first, parsedGroup.second)
             return@withContext
         }
-        val entity = messageDao.getById(messageId) ?: return@withContext
+        val entity = messageDao.getById(messageId)
+        if (entity == null) {
+            // Outbox-only events (e.g. REACTION envelopes keyed by eventId) still get ACKed
+            outboxDao.updateStatus(messageId, OUTBOX_ACKED, null, System.currentTimeMillis())
+            return@withContext
+        }
         outboxDao.updateStatus(messageId, OUTBOX_ACKED, null, System.currentTimeMillis())
         updateMessageAndPreviewStatus(
             conversationId = entity.conversationId,
@@ -1202,12 +1207,7 @@ class HybridMessengerRepository(
                         eventId = event.eventId
                     )
                     outboxDao.markRetryAttempt(event.eventId, OUTBOX_SENDING, null, System.currentTimeMillis())
-                    val acked = transport.sendReaction(reaction)
-                    if (acked) {
-                        outboxDao.updateStatus(event.eventId, OUTBOX_ACKED, null, System.currentTimeMillis())
-                    } else {
-                        outboxDao.updateStatus(event.eventId, OUTBOX_FAILED, "No reaction ACK", System.currentTimeMillis())
-                    }
+                    dispatchReaction(event.peerId, reaction)
                 }
 
                 EVENT_TEXT -> {
@@ -1312,8 +1312,9 @@ class HybridMessengerRepository(
             )
 
             outboxDao.markRetryAttempt(eventId, OUTBOX_SENDING, null, System.currentTimeMillis())
-            val acked = transport.sendReaction(
-                TransportReaction(
+            dispatchReaction(
+                peerId = peerId,
+                reaction = TransportReaction(
                     messageId = messageId,
                     senderId = SELF_SENDER_ID,
                     emoji = newEmoji,
@@ -1321,12 +1322,59 @@ class HybridMessengerRepository(
                     eventId = eventId
                 )
             )
-            if (acked) {
-                outboxDao.updateStatus(eventId, OUTBOX_ACKED, null, System.currentTimeMillis())
-            } else {
-                outboxDao.updateStatus(eventId, OUTBOX_FAILED, "Waiting for peer reconnect", System.currentTimeMillis())
+        }
+    }
+
+    /**
+     * Routes reaction updates through the existing [MeshRelayEngine] + [CompositeMeshSink]
+     * (Wi-Fi Direct preferred, Bluetooth RFCOMM fallback, no duplicate send) whenever the
+     * peer has a known stable `nodeId`. Falls back to direct Bluetooth RFCOMM only for
+     * legacy peers without a mapped `nodeId`.
+     */
+    internal suspend fun dispatchReaction(peerId: String, reaction: TransportReaction): Boolean {
+        val relay = meshRelayEngine
+        val resolvedNodeId = resolveNodeIdForPeer(peerId)
+        if (relay != null && resolvedNodeId != null) {
+            val payload = """{"messageId":${MeshJson.quote(reaction.messageId)},"emoji":${MeshJson.quote(reaction.emoji)}}"""
+            val outcome = relay.originateEnvelope(
+                messageId = reaction.eventId,
+                destinationPeerId = resolvedNodeId,
+                payloadType = MeshPayloadType.REACTION,
+                payloadJson = payload
+            )
+            val currentOutboxStatus = outboxDao.getById(reaction.eventId)?.status
+            if (currentOutboxStatus == OUTBOX_ACKED) {
+                return true // Synchronous E2E ACK already marked outbox ACKNOWLEDGED
+            }
+            return when (outcome.deliveryState) {
+                MeshDeliveryState.ACKNOWLEDGED_BY_DESTINATION,
+                MeshDeliveryState.REACHED_DESTINATION -> {
+                    outboxDao.updateStatus(reaction.eventId, OUTBOX_ACKED, null, System.currentTimeMillis())
+                    true
+                }
+                MeshDeliveryState.FORWARDED_TO_RELAY -> {
+                    // Handed off to transport/relay; wait for E2E ACK to mark OUTBOX_ACKED
+                    outboxDao.updateStatus(reaction.eventId, OUTBOX_QUEUED, null, System.currentTimeMillis())
+                    true
+                }
+                MeshDeliveryState.ACCEPTED_LOCAL -> {
+                    outboxDao.updateStatus(reaction.eventId, OUTBOX_QUEUED, outcome.reason, System.currentTimeMillis())
+                    false
+                }
+                else -> {
+                    outboxDao.updateStatus(reaction.eventId, OUTBOX_FAILED, outcome.reason ?: "Reaction send failed", System.currentTimeMillis())
+                    false
+                }
             }
         }
+
+        val acked = transport.sendReaction(reaction)
+        if (acked) {
+            outboxDao.updateStatus(reaction.eventId, OUTBOX_ACKED, null, System.currentTimeMillis())
+        } else {
+            outboxDao.updateStatus(reaction.eventId, OUTBOX_FAILED, "Waiting for peer reconnect", System.currentTimeMillis())
+        }
+        return acked
     }
 
     override fun togglePinConversation(conversationId: String) {
