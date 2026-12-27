@@ -1,108 +1,77 @@
-# Charcoal
+# CHARC
 
-**Offline campus messenger** for Android — direct 1-to-1 messaging over Bluetooth Classic (RFCOMM) with zero internet, zero servers, and full local persistence.
+**Chat without internet.**  
+CHARC (Charcoal) is an offline Android messenger for campuses and low-signal areas. It lets nearby phones message each other directly using **Bluetooth**, **Wi-Fi Direct**, and **multi-hop mesh relay** — with zero internet, zero servers, and zero accounts.
 
-## Features
+---
 
-- **Offline Bluetooth Classic RFCOMM Transport**
-  - Direct peer-to-peer messaging with no Wi-Fi, cellular data, or backend server required.
-  - Custom length-prefixed binary framing (`[1 byte frameType][4 bytes payloadLength][payload bytes]`).
-  - `CHARC` hello/ack handshake to verify peers on connection.
-  - Foreground connection service (`CharcoalConnectionService`) for reliable background listening and auto-reconnect.
-- **Nearby Discovery**
-  - Dedicated Nearby screen for scanning, discovering, and connecting to bonded or nearby Bluetooth devices.
-  - Live connection status tracking (`Disconnected`, `Searching`, `Available`, `Connecting`, `Connected`, `Error`).
-- **Reliable Messaging & Durable Outbox**
-  - 5-state delivery tracking: `PENDING`, `SENDING`, `SENT`, `DELIVERED`, and `FAILED` (plus legacy `READ` for sample chats).
-  - Explicit receiver ACK packets confirmed only after Room persistence succeeds.
-  - Durable SQLite outbox (`outbox_events`) with retry handling for offline/interrupted messages and reactions.
-- **Rich Media & Interactions**
-  - Chunked binary image transfer (16 KB chunks) with SHA-256 integrity verification and live progress tracking.
-  - In-app camera capture and gallery sharing via `FileProvider`.
-  - Message replies with quoted previews.
-  - Live emoji reactions with ACKed synchronization.
-  - Cached profile picture sync using SHA-256 metadata checks to transfer only when changed.
-- **Local Persistence & Conversation Management**
-  - Room (SQLite) database (`charcoal_campus.db`, schema v5) with explicit non-destructive migrations (`1 -> 5`).
-  - Monotonic message ordering, conversation search, Pin/Unpin chats, and local Delete Chat.
-  - Local user profile setup and settings persistence.
-- **Modern Android UI**
-  - Built with Jetpack Compose, Material 3, Navigation Compose, and adaptive edge-to-edge theming.
-  - Onboarding, Splash, Profile setup/view/edit, Conversations, Chat, Nearby, New Conversation, Search, Connection Status, and Settings screens.
+## What It Does
+
+- **Direct Offline Chat** — Message nearby phones over **Bluetooth Classic (RFCOMM)** or **Wi-Fi Direct (TCP)**. No cellular data, Wi-Fi router, or cloud backend needed.
+- **Mesh Relay (Store-and-Forward)** — If someone isn't directly in range, messages can hop through intermediate CHARC phones and wait locally until the recipient reconnects.
+- **Private & Group Chats** — Start 1-to-1 chats or create offline groups with member management and renaming.
+- **Photos & Voice Messages** — Send compressed photos (gallery or camera) and hold-to-record voice notes (`.m4a`) with SHA-256 verification.
+- **Reliable Delivery** — Persistent Room database, delivery states (`Pending`, `Sending`, `Sent`, `Delivered`, `Failed`), end-to-end acknowledgments, duplicate suppression, and automatic retry on reconnect.
+- **Everyday Messaging UX** — Replies, emoji reactions (over both Bluetooth and Wi-Fi Direct), pinned chats, search, unread badges, notifications with deep links, and dark/light theme.
+
+## How It Works
+
+1. Open **CHARC** on two or more Android phones and complete the quick local profile setup (no phone number or email required).
+2. Go to **Nearby** and scan/connect using **Bluetooth** or **Wi-Fi Direct**.
+3. Once connected, start chatting — if you have both connected, CHARC prefers **Wi-Fi Direct** for faster transfers and falls back to **Bluetooth** automatically.
+4. Keep **Relay Messages** enabled in **Settings** to help pass messages between nearby peers who aren't directly connected.
+
+## Current Limitations
+
+- **Direct link required for media:** Photos and voice messages require a direct Bluetooth or Wi-Fi Direct connection to the recipient (multi-hop relay currently carries text, reactions, and group sync).
+- **Real devices required:** Android emulators don't support Bluetooth Classic RFCOMM or Wi-Fi Direct, so live peer-to-peer messaging must be tested on physical Android 8.0+ (API 26+) devices.
+- **Background listening:** CHARC runs a lightweight foreground service to stay reachable, though aggressive OEM battery-saving modes can still pause it.
 
 ## Tech Stack
 
-| Layer | Technology |
-| --- | --- |
-| Language | Kotlin `2.2.20` (JVM 17) |
-| UI | Jetpack Compose (`2025.05.01` BOM), Material 3, Navigation Compose `2.9.0` |
-| Persistence | Room `2.7.2` with KSP `2.2.20-2.0.4` |
-| Async | Kotlin Coroutines `1.10.2`, StateFlow / SharedFlow |
-| Transport | Android Bluetooth Classic RFCOMM |
-| Testing | JUnit `4.13.2`, `kotlinx-coroutines-test` |
-| Build | Android Gradle Plugin `9.2.0`, `compileSdk 36`, `targetSdk 36`, `minSdk 26` |
+- **Language & UI:** Kotlin `2.2.20`, Jetpack Compose, Material 3, Navigation Compose
+- **Local Storage:** Room (SQLite, schema v8) with non-destructive migrations
+- **Transports:** Bluetooth Classic RFCOMM + Wi-Fi Direct TCP + multi-hop `MeshRelayEngine`
+- **Concurrency:** Kotlin Coroutines & `StateFlow` / `SharedFlow`
+- **SDK:** `minSdk 26` (Android 8.0) · `targetSdk 36` · `compileSdk 36`
 
 ## Project Structure
 
 ```text
 app/src/main/java/com/campus/charcoal/
-├── CharcoalApplication.kt
-├── MainActivity.kt
+├── CharcoalApplication.kt   # App wiring (transports, mesh relay, notifications)
+├── MainActivity.kt          # Entry point & notification deep links
 ├── data/
-│   ├── demo/          # Sample data provider
-│   ├── local/         # Room database, DAOs, and entities
-│   ├── repository/    # Hybrid, Demo, NetworkStatus, and Preferences repositories
-│   ├── storage/       # Local image storage and SHA-256 helpers
-│   └── transport/     # Bluetooth RFCOMM transport, permissions, and foreground service
-├── model/             # Domain models (Contact, Conversation, Message, Status, Profile, etc.)
-└── ui/
-    ├── components/    # Reusable Compose UI components
-    ├── navigation/    # NavHost and route definitions
-    ├── screens/       # App screens
-    ├── theme/         # Colors, typography, spacing, and Material 3 theme
-    └── viewmodel/     # Screen-level ViewModels
+│   ├── group/               # Offline group models & sync protocol
+│   ├── local/               # Room database (v8), DAOs, and entities
+│   ├── mesh/                # Multi-hop relay engine, topology, and envelope codec
+│   ├── notifications/       # Message notifications & deduplication gate
+│   ├── repository/          # Hybrid messaging repository & local preferences
+│   ├── storage/             # Image, avatar, and voice-note helpers
+│   └── transport/           # Bluetooth RFCOMM, foreground service, and Wi-Fi Direct
+├── model/                   # Domain models
+└── ui/                      # Compose screens, components, theme, navigation, ViewModels
 ```
 
-## Permissions
+## Build & Test
 
-Charcoal requests only the device permissions needed for offline messaging and optional photo sharing:
+### Requirements
+- Android Studio (JDK 17)
+- Android SDK 36
+- Two or more physical Android devices (API 26+) for live messaging
 
-- **Bluetooth (Android 12+ / API 31+):** `BLUETOOTH_SCAN` (`neverForLocation`), `BLUETOOTH_CONNECT`, `BLUETOOTH_ADVERTISE`
-- **Bluetooth (Android 8–11 / API 26–30):** `BLUETOOTH`, `BLUETOOTH_ADMIN`, `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`
-- **Foreground Service & Notifications:** `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_CONNECTED_DEVICE`, `POST_NOTIFICATIONS`
-- **Camera:** `CAMERA` (for optional in-app photo messages and profile avatars)
-
-## Getting Started
-
-### Prerequisites
-
-- **Android Studio** (supporting AGP `9.2.0` / JDK `17`)
-- **Android SDK 36** installed
-- Two physical Android devices (Android 8.0 / API 26+) with Bluetooth enabled to test live peer-to-peer messaging (emulators do not support Bluetooth Classic RFCOMM)
-
-### Build & Run
-
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/gurvindersrepo/charc.git
-   cd charc
-   ```
-2. Open the project in Android Studio and let Gradle sync.
-3. Run the app on your connected device(s).
-
-From a terminal with Gradle installed:
-
+### Commands
 ```bash
+git clone https://github.com/gurvindersrepo/charc.git
+cd charc
+
+# Build debug APK
 gradle assembleDebug
+
+# Run unit tests
 gradle testDebugUnitTest
 ```
 
-### Unit Tests
-
-Unit tests live in `app/src/test/java/com/campus/charcoal/`:
-- `NearbyDiscoveryUnitTest.kt`
-- `ReliabilityUnitTest.kt`
-
 ## License
 
-This project currently has no license file. Add a `LICENSE` file if you intend to distribute or accept contributions.
+No license file is currently included in this repository. Add a `LICENSE` file if you plan to distribute or accept external contributions.
