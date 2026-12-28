@@ -157,6 +157,7 @@ class BluetoothRfcommTransport(
     private val sessions = ConcurrentHashMap<String, PeerSession>()
     private val nodeToAddress = ConcurrentHashMap<String, String>()
     private val connectJobs = ConcurrentHashMap<String, Job>()
+    private val connectingAddresses = ConcurrentHashMap.newKeySet<String>()
 
     private val pendingAcks = ConcurrentHashMap<String, PendingAck>()
     private val incomingTransfers = ConcurrentHashMap<String, IncomingImageTransfer>()
@@ -201,7 +202,7 @@ class BluetoothRfcommTransport(
                         val verifiedPeers = currentVerifiedPeers()
                         val nextState = when {
                             verifiedPeers.isNotEmpty() -> PeerConnectionState.CONNECTED
-                            connectJobs.values.any { it.isActive } -> PeerConnectionState.CONNECTING
+                            currentConnectingAddresses().isNotEmpty() -> PeerConnectionState.CONNECTING
                             current.discoveredPeers.isNotEmpty() -> PeerConnectionState.AVAILABLE
                             current.state == PeerConnectionState.ERROR -> PeerConnectionState.ERROR
                             else -> PeerConnectionState.DISCONNECTED
@@ -290,9 +291,15 @@ class BluetoothRfcommTransport(
 
     fun getVerifiedAddressForNode(nodeId: String): String? = nodeToAddress[nodeId]
 
+    fun getVerifiedNodeIdForAddress(address: String): String? =
+        sessions.entries.firstOrNull {
+            it.key.equals(address, ignoreCase = true) && it.value.handshakeCompleted
+        }?.value?.nodeId
+
     override fun cancelConnection() {
         connectJobs.values.forEach { it.cancel() }
         connectJobs.clear()
+        connectingAddresses.clear()
         val unverified = sessions.values.filter { !it.handshakeCompleted }.map { it.address }
         unverified.forEach { address ->
             closeSession(address, nextState = null, message = "Connection canceled.")
@@ -665,10 +672,22 @@ class BluetoothRfcommTransport(
             ?: runCatching { targetDevice.name }.getOrNull()?.takeIf { it.isNotBlank() }
             ?: "Bluetooth peer ($resolvedAddress)"
 
+        connectingAddresses.add(resolvedAddress)
         if (currentVerifiedPeers().isEmpty()) {
-            _status.update { it.copy(state = PeerConnectionState.CONNECTING, statusMessage = "Connecting to $peerName…") }
+            _status.update {
+                it.copy(
+                    state = PeerConnectionState.CONNECTING,
+                    connectingPeerAddresses = currentConnectingAddresses(),
+                    statusMessage = "Connecting to $peerName…"
+                )
+            }
         } else {
-            _status.update { it.copy(statusMessage = "Adding link to $peerName…") }
+            _status.update {
+                it.copy(
+                    connectingPeerAddresses = currentConnectingAddresses(),
+                    statusMessage = "Adding link to $peerName…"
+                )
+            }
         }
 
         val job = scope.launch {
@@ -686,17 +705,22 @@ class BluetoothRfcommTransport(
                 handleConnectedSocket(socket, connectedPeer)
             } catch (e: IOException) {
                 runCatching { socket?.close() }
+                connectingAddresses.remove(resolvedAddress)
+                connectJobs.remove(resolvedAddress)
                 publishSessionStatus(
                     fallbackState = PeerConnectionState.ERROR,
                     message = "Could not connect to $peerName. Make sure Charcoal is listening on that phone."
                 )
             } catch (e: SecurityException) {
                 runCatching { socket?.close() }
+                connectingAddresses.remove(resolvedAddress)
+                connectJobs.remove(resolvedAddress)
                 publishSessionStatus(
                     fallbackState = PeerConnectionState.ERROR,
                     message = "Bluetooth permission denied while connecting."
                 )
             } finally {
+                connectingAddresses.remove(resolvedAddress)
                 connectJobs.remove(resolvedAddress)
             }
         }
@@ -1447,6 +1471,7 @@ class BluetoothRfcommTransport(
     override fun disconnect() {
         connectJobs.values.forEach { it.cancel() }
         connectJobs.clear()
+        connectingAddresses.clear()
         closeAllSessions(
             nextState = PeerConnectionState.DISCONNECTED,
             message = "Disconnected."
@@ -1456,6 +1481,7 @@ class BluetoothRfcommTransport(
     override fun disconnectPeer(peerId: String) {
         val address = nodeToAddress[peerId] ?: peerId
         connectJobs.remove(address)?.cancel()
+        connectingAddresses.remove(address)
         closeSession(
             address = address,
             nextState = PeerConnectionState.DISCONNECTED,
@@ -1531,6 +1557,9 @@ class BluetoothRfcommTransport(
             .map { it.peer.copy(state = PeerConnectionState.CONNECTED) }
             .sortedBy { it.name.lowercase() }
 
+    private fun currentConnectingAddresses(): Set<String> =
+        (connectingAddresses + sessions.values.filter { !it.handshakeCompleted }.map { it.address }).toSet()
+
     private fun connectedSummary(peers: List<DiscoveredPeer>): String = when (peers.size) {
         0 -> "Ready. Listen or scan for nearby phones."
         1 -> "Connected directly to ${peers.first().name}"
@@ -1542,6 +1571,7 @@ class BluetoothRfcommTransport(
         message: String? = null
     ) {
         val verified = currentVerifiedPeers()
+        val connecting = currentConnectingAddresses()
         val connectedAddrs = verified.map { it.address }.toSet()
         _status.update { current ->
             val updatedPeers = current.discoveredPeers.map { peer ->
@@ -1555,7 +1585,7 @@ class BluetoothRfcommTransport(
             }
             val nextState = when {
                 verified.isNotEmpty() -> PeerConnectionState.CONNECTED
-                connectJobs.values.any { it.isActive } -> PeerConnectionState.CONNECTING
+                connecting.isNotEmpty() -> PeerConnectionState.CONNECTING
                 fallbackState == PeerConnectionState.DISCONNECTED && updatedPeers.isNotEmpty() ->
                     PeerConnectionState.AVAILABLE
                 else -> fallbackState
@@ -1564,6 +1594,7 @@ class BluetoothRfcommTransport(
                 state = nextState,
                 connectedPeer = verified.firstOrNull(),
                 connectedPeers = verified,
+                connectingPeerAddresses = connecting,
                 discoveredPeers = updatedPeers,
                 statusMessage = message ?: connectedSummary(verified)
             )

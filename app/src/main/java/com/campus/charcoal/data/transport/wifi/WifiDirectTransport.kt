@@ -667,6 +667,7 @@ class WifiDirectTransport(
                             state = PeerConnectionState.CONNECTED,
                             connectedPeer = peer,
                             connectedNodeId = remoteNodeId,
+                            connectedNodeIds = currentConnectedNodeIds(),
                             statusMessage = "Connected via Wi-Fi Direct to $remoteName"
                         )
                     }
@@ -827,12 +828,14 @@ class WifiDirectTransport(
         session.readerJob?.cancel()
         runCatching { session.socket.close() }
         val remaining = sessionsByNodeId.values.firstOrNull { it.handshakeCompleted }
+        val connectedIds = currentConnectedNodeIds()
         if (remaining == null && message != null) {
             _status.update {
                 it.copy(
                     state = PeerConnectionState.DISCONNECTED,
                     connectedPeer = null,
                     connectedNodeId = null,
+                    connectedNodeIds = emptySet(),
                     statusMessage = message
                 )
             }
@@ -848,11 +851,18 @@ class WifiDirectTransport(
                     state = PeerConnectionState.CONNECTED,
                     connectedPeer = remainingPeer,
                     connectedNodeId = remaining.nodeId,
+                    connectedNodeIds = connectedIds,
                     statusMessage = "Connected via Wi-Fi Direct to ${remaining.displayName}"
                 )
             }
         }
     }
+
+    private fun currentConnectedNodeIds(): Set<String> =
+        sessionsByNodeId.entries
+            .filter { it.value.handshakeCompleted }
+            .map { it.key }
+            .toSet()
 
     private fun closeTcpLayer(message: String) {
         serverJob?.cancel()
@@ -874,6 +884,7 @@ class WifiDirectTransport(
                 groupOwnerAddress = null,
                 connectedPeer = null,
                 connectedNodeId = null,
+                connectedNodeIds = emptySet(),
                 statusMessage = message
             )
         }

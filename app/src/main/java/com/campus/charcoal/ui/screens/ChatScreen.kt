@@ -80,8 +80,6 @@ import androidx.core.content.FileProvider
 import com.campus.charcoal.data.storage.AudioRecorderHelper
 import com.campus.charcoal.data.transport.BluetoothPermissions
 import kotlinx.coroutines.delay
-import com.campus.charcoal.data.transport.PeerConnectionState
-import com.campus.charcoal.model.ConnectionState
 import com.campus.charcoal.model.Message
 import com.campus.charcoal.ui.components.ChatComposer
 import com.campus.charcoal.ui.components.ConnectionBadge
@@ -92,7 +90,9 @@ import com.campus.charcoal.ui.components.EmptyState
 import com.campus.charcoal.ui.components.MessageBubble
 import com.campus.charcoal.ui.theme.CharcoalTheme
 import com.campus.charcoal.ui.theme.Spacing
+import com.campus.charcoal.ui.viewmodel.ChatPeerConnectionStatus
 import com.campus.charcoal.ui.viewmodel.ChatUiState
+import com.campus.charcoal.ui.viewmodel.resolveChatPeerStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -117,13 +117,23 @@ fun ChatScreen(
     onToggleEmojiBar: () -> Unit,
     onNetworkStatusClick: () -> Unit,
     onOpenGroupDetails: (String) -> Unit = {},
-    isConnectedViaWifiDirect: Boolean = false
+    isConnectedViaWifiDirect: Boolean = false,
+    peerConnectionStatus: ChatPeerConnectionStatus? = null
 ) {
     val context = LocalContext.current
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val contact = uiState.conversation?.contact
+    val effectivePeerStatus = if (contact != null && uiState.isLiveConversation && !uiState.conversation.isGroup) {
+        peerConnectionStatus ?: resolveChatPeerStatus(
+            contactHandle = contact.handle,
+            transportStatus = uiState.transportStatus,
+            wifiConnectedNodeIds = if (isConnectedViaWifiDirect) setOf(contact.handle) else emptySet()
+        )
+    } else {
+        null
+    }
 
     var viewingImagePath by remember { mutableStateOf<String?>(null) }
     var showPeerSheet by remember { mutableStateOf(false) }
@@ -288,11 +298,12 @@ fun ChatScreen(
                             .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        val headerDotState = effectivePeerStatus?.dotState ?: contact.connectionState
                         ContactAvatar(
                             initials = contact.initials,
                             colorIndex = contact.avatarColorIndex,
                             size = Spacing.AvatarSmall,
-                            connectionState = contact.connectionState,
+                            connectionState = headerDotState,
                             avatarLocalPath = contact.avatarLocalPath
                         )
 
@@ -310,23 +321,15 @@ fun ChatScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
-                                ConnectionDot(state = contact.connectionState, size = 6.dp)
+                                ConnectionDot(state = headerDotState, size = 6.dp)
                                 Text(
-                                    text = if (uiState.conversation.isGroup) {
-                                        "${uiState.conversation.memberCount} members · Tap for group details"
-                                    } else if (isConnectedViaWifiDirect) {
-                                        "Connected via Wi-Fi Direct"
-                                    } else if (uiState.isLiveConversation) {
-                                        val isThisPeerConnected = uiState.transportStatus.connectedPeer?.address == contact.handle &&
-                                            uiState.transportStatus.state == PeerConnectionState.CONNECTED
-                                        val isConnecting = uiState.transportStatus.state == PeerConnectionState.CONNECTING
-                                        when {
-                                            isThisPeerConnected -> "Connected · Tap for details"
-                                            isConnecting -> "Connecting…"
-                                            else -> "Disconnected · Tap to reconnect"
-                                        }
-                                    } else {
-                                        "${contact.connectionState.label} · local demo"
+                                    text = when {
+                                        uiState.conversation.isGroup ->
+                                            "${uiState.conversation.memberCount} members · Tap for group details"
+                                        effectivePeerStatus != null ->
+                                            effectivePeerStatus.statusLabel
+                                        else ->
+                                            "${contact.connectionState.label} · local demo"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -521,20 +524,10 @@ fun ChatScreen(
     }
 
     // Reconnect / Peer Details Bottom Sheet
-    if (showPeerSheet && contact != null && uiState.isLiveConversation) {
-        val isThisPeerConnected = uiState.transportStatus.connectedPeer?.address == contact.handle &&
-            uiState.transportStatus.state == PeerConnectionState.CONNECTED
-        val isConnecting = uiState.transportStatus.state == PeerConnectionState.CONNECTING
-        val displayState = when {
-            isThisPeerConnected -> PeerConnectionState.CONNECTED
-            isConnecting -> PeerConnectionState.CONNECTING
-            else -> PeerConnectionState.DISCONNECTED
-        }
-        val dotState = when (displayState) {
-            PeerConnectionState.CONNECTED -> ConnectionState.DIRECT
-            PeerConnectionState.CONNECTING -> ConnectionState.SEARCHING
-            else -> ConnectionState.OFFLINE
-        }
+    if (showPeerSheet && contact != null && effectivePeerStatus != null) {
+        val isThisPeerConnected = effectivePeerStatus.isConnected
+        val isConnecting = effectivePeerStatus.isConnecting
+        val dotState = effectivePeerStatus.dotState
 
         ModalBottomSheet(
             onDismissRequest = { showPeerSheet = false },
@@ -567,16 +560,14 @@ fun ChatScreen(
                     color = CharcoalTheme.colors.textMuted
                 )
                 Spacer(modifier = Modifier.height(10.dp))
-                ConnectionBadge(state = dotState, customLabel = displayState.label)
+                ConnectionBadge(state = dotState, customLabel = effectivePeerStatus.sheetBadgeLabel)
 
-                uiState.transportStatus.statusMessage?.let { msg ->
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = msg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = effectivePeerStatus.detailMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
 
                 Spacer(modifier = Modifier.height(20.dp))
 

@@ -24,6 +24,7 @@ data class WifiDirectStatus(
     val groupOwnerAddress: String? = null,
     val connectedPeer: WifiDirectPeer? = null,
     val connectedNodeId: String? = null,
+    val connectedNodeIds: Set<String> = emptySet(),
     val peers: List<WifiDirectPeer> = emptyList(),
     val statusMessage: String = "Wi-Fi Direct standby",
     val activeTransportLabel: String = "Wi-Fi Direct (TCP)"

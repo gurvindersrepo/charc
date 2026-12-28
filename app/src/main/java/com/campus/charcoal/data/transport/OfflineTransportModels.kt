@@ -94,6 +94,7 @@ data class TransportStatus(
     val state: PeerConnectionState = PeerConnectionState.DISCONNECTED,
     val connectedPeer: DiscoveredPeer? = null,
     val connectedPeers: List<DiscoveredPeer> = emptyList(),
+    val connectingPeerAddresses: Set<String> = emptySet(),
     val discoveredPeers: List<DiscoveredPeer> = emptyList(),
     val isDiscovering: Boolean = false,
     val isListening: Boolean = false,

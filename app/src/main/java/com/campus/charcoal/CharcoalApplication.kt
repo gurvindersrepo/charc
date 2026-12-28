@@ -22,6 +22,7 @@ import com.campus.charcoal.data.transport.TransportMessage
 import com.campus.charcoal.data.transport.TransportReaction
 import com.campus.charcoal.data.transport.wifi.CompositeMeshSink
 import com.campus.charcoal.data.transport.wifi.WifiDirectTransport
+import com.campus.charcoal.model.ConnectionState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -127,9 +128,10 @@ class AppContainer(application: Application) {
                 if (handle.startsWith("node-")) {
                     handle
                 } else {
-                    peerTopologyTracker.snapshot().connectedPeers
-                        .firstOrNull { it.address.equals(handle, ignoreCase = true) }
-                        ?.nodeId
+                    offlineTransport.getVerifiedNodeIdForAddress(handle)
+                        ?: peerTopologyTracker.snapshot().connectedPeers
+                            .firstOrNull { it.address.equals(handle, ignoreCase = true) }
+                            ?.nodeId
                         ?: preferencesRepository.getNodeIdForBtAddress(handle)
                 }
             },
@@ -160,6 +162,7 @@ class AppContainer(application: Application) {
                 address = address,
                 relayCapable = relayCapable
             )
+            hybridMessengerRepository.updatePeerConnectionState(nodeId, ConnectionState.DIRECT)
             meshRelayEngine.onPeerConnected(nodeId)
             meshRelayEngine.broadcastTopologyAnnouncement()
         }
@@ -186,13 +189,31 @@ class AppContainer(application: Application) {
                 address = address,
                 relayCapable = relayCapable
             )
+            hybridMessengerRepository.updatePeerConnectionState(nodeId, ConnectionState.DIRECT)
             meshRelayEngine.onPeerConnected(nodeId)
             meshRelayEngine.broadcastTopologyAnnouncement()
             hybridMessengerRepository.flushPendingOutboxForPeer(nodeId)
         }
         wifiDirectTransport.setOnPeerDisconnectedHandler { nodeId ->
-            if (offlineTransport.getVerifiedAddressForNode(nodeId) == null) {
+            val btAddress = offlineTransport.getVerifiedAddressForNode(nodeId)
+            if (btAddress != null) {
+                // Restore the active Bluetooth address so later BT disconnects do not get stuck on "wifi:..."
+                val existing = peerTopologyTracker.snapshot().connectedPeers.firstOrNull { it.nodeId == nodeId }
+                peerTopologyTracker.onDirectPeerConnected(
+                    nodeId = nodeId,
+                    displayName = existing?.displayName ?: nodeId,
+                    address = btAddress,
+                    relayCapable = existing?.isRelayCapable ?: true
+                )
+            } else {
                 peerTopologyTracker.onDirectPeerDisconnected(nodeId)
+                appScope.launch {
+                    if (!wifiDirectTransport.isConnectedToNode(nodeId) &&
+                        offlineTransport.getVerifiedAddressForNode(nodeId) == null
+                    ) {
+                        hybridMessengerRepository.updatePeerConnectionState(nodeId, ConnectionState.OFFLINE)
+                    }
+                }
             }
         }
 
@@ -206,16 +227,26 @@ class AppContainer(application: Application) {
         }
         appScope.launch {
             offlineTransport.observeConnectionState().collect { status ->
-                val connectedAddresses = status.connectedPeers.map { it.address }.toSet()
+                val connectedAddresses = status.connectedPeers.map { it.address.uppercase() }.toSet()
                 val snapshot = peerTopologyTracker.snapshot()
                 snapshot.connectedPeers.forEach { peer ->
-                    val addr = peer.address ?: return@forEach
-                    if (!addr.startsWith("wifi:") && addr !in connectedAddresses) {
+                    val isWifi = wifiDirectTransport.isConnectedToNode(peer.nodeId)
+                    val addr = peer.address
+                    val isBt = offlineTransport.getVerifiedAddressForNode(peer.nodeId) != null ||
+                        (addr != null && !addr.startsWith("wifi:") && addr.uppercase() in connectedAddresses)
+                    if (!isWifi && !isBt) {
                         peerTopologyTracker.onDirectPeerDisconnected(peer.nodeId)
+                    } else if (isWifi && !isBt && addr != "wifi:${peer.nodeId}") {
+                        peerTopologyTracker.onDirectPeerConnected(
+                            nodeId = peer.nodeId,
+                            displayName = peer.displayName,
+                            address = "wifi:${peer.nodeId}",
+                            relayCapable = peer.isRelayCapable
+                        )
                     }
                 }
                 status.discoveredPeers.forEach { discovered ->
-                    if (discovered.address !in connectedAddresses) {
+                    if (discovered.address.uppercase() !in connectedAddresses) {
                         peerTopologyTracker.onDeviceDiscovered(
                             nodeId = discovered.id,
                             displayName = discovered.name,

@@ -40,6 +40,7 @@ import com.campus.charcoal.ui.viewmodel.ConversationsViewModel
 import com.campus.charcoal.ui.viewmodel.NearbyViewModel
 import com.campus.charcoal.ui.viewmodel.NewConversationViewModel
 import com.campus.charcoal.ui.viewmodel.SearchViewModel
+import com.campus.charcoal.ui.viewmodel.resolveChatPeerStatus
 
 @Composable
 fun CharcoalNavHost(
@@ -213,17 +214,56 @@ fun CharcoalNavHost(
             )
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
             val wifiDirectStatus by container.wifiDirectTransport.status.collectAsStateWithLifecycle()
+            val topologyStatus by container.peerTopologyTracker.status.collectAsStateWithLifecycle()
             val contactHandle = uiState.conversation?.contact?.handle.orEmpty()
-            val isWifiConnectedForChat = contactHandle.isNotBlank() &&
-                (wifiDirectStatus.connectedNodeId == contactHandle ||
-                    container.peerTopologyTracker.snapshot().connectedPeers.any {
-                        it.address.equals(contactHandle, ignoreCase = true) &&
-                            container.wifiDirectTransport.isConnectedToNode(it.nodeId)
-                    })
+
+            val resolvedNodeId = when {
+                contactHandle.isBlank() -> null
+                contactHandle.startsWith("node-") -> contactHandle
+                else -> container.offlineTransport.getVerifiedNodeIdForAddress(contactHandle)
+                    ?: topologyStatus.connectedPeers.firstOrNull {
+                        it.address.equals(contactHandle, ignoreCase = true)
+                    }?.nodeId
+                    ?: container.preferencesRepository.getNodeIdForBtAddress(contactHandle)
+            }
+            val resolvedBtAddress = when {
+                contactHandle.isBlank() -> null
+                !contactHandle.startsWith("node-") -> contactHandle
+                else -> container.offlineTransport.getVerifiedAddressForNode(contactHandle)
+                    ?: container.preferencesRepository.getBtAddressForNode(contactHandle)
+            }
+            val connectedBtNodeIds = uiState.transportStatus.connectedPeers
+                .mapNotNull { peer ->
+                    container.offlineTransport.getVerifiedNodeIdForAddress(peer.address)
+                        ?: topologyStatus.connectedPeers.firstOrNull {
+                            it.address.equals(peer.address, ignoreCase = true)
+                        }?.nodeId
+                        ?: container.preferencesRepository.getNodeIdForBtAddress(peer.address)
+                }
+                .toSet()
+
+            val wifiConnectedNodeIds = buildSet {
+                addAll(wifiDirectStatus.connectedNodeIds)
+                wifiDirectStatus.connectedNodeId?.takeIf { it.isNotBlank() }?.let { add(it) }
+                if (resolvedNodeId != null && container.wifiDirectTransport.isConnectedToNode(resolvedNodeId)) {
+                    add(resolvedNodeId)
+                }
+            }
+
+            val peerConnectionStatus = resolveChatPeerStatus(
+                contactHandle = contactHandle,
+                resolvedNodeId = resolvedNodeId,
+                resolvedBtAddress = resolvedBtAddress,
+                transportStatus = uiState.transportStatus,
+                wifiConnectedNodeIds = wifiConnectedNodeIds,
+                topologyStatus = topologyStatus,
+                connectedBtNodeIds = connectedBtNodeIds
+            )
 
             ChatScreen(
                 uiState = uiState,
-                isConnectedViaWifiDirect = isWifiConnectedForChat,
+                peerConnectionStatus = peerConnectionStatus,
+                isConnectedViaWifiDirect = peerConnectionStatus.isConnectedViaWifiDirect,
                 onBack = { navController.popBackStack() },
                 onComposerTextChange = viewModel::onComposerTextChange,
                 onSend = viewModel::sendMessage,
@@ -234,8 +274,15 @@ fun CharcoalNavHost(
                 onToggleReaction = viewModel::toggleReaction,
                 onCancelTransfer = viewModel::cancelTransfer,
                 onRetryMessage = viewModel::retryMessage,
-                onReconnectPeer = viewModel::reconnectPeer,
-                onDisconnectPeer = viewModel::disconnectPeer,
+                onReconnectPeer = { viewModel.reconnectPeer(resolvedBtAddress) },
+                onDisconnectPeer = {
+                    if (peerConnectionStatus.isConnectedViaWifiDirect) {
+                        container.wifiDirectTransport.disconnect()
+                    }
+                    if (peerConnectionStatus.isConnectedViaBluetooth) {
+                        container.offlineTransport.disconnectPeer(resolvedBtAddress ?: contactHandle)
+                    }
+                },
                 onToggleEmojiBar = viewModel::toggleEmojiBar,
                 onNetworkStatusClick = {
                     navController.navigate(Routes.CONNECTION_STATUS)

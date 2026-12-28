@@ -785,6 +785,12 @@ class HybridMessengerRepository(
         scope.launch {
             transport.observeConnectionState().collect { status ->
                 val connectedPeers = status.connectedPeers
+                val connectedBtAddrs = connectedPeers.map { it.address.lowercase(Locale.US) }.toSet()
+                val connectedBtNodeIds = connectedPeers.mapNotNull { resolveNodeIdForPeer(it.address) }.toSet()
+                val connectedCanonicalKeys = connectedPeers
+                    .mapNotNull { runCatching { resolveCanonicalPeerKey(it.address).lowercase(Locale.US) }.getOrNull() }
+                    .toSet()
+
                 if (connectedPeers.isNotEmpty() && status.state == PeerConnectionState.CONNECTED) {
                     var totalPending = 0
                     for (connected in connectedPeers) {
@@ -810,24 +816,83 @@ class HybridMessengerRepository(
                     _reconnectedFailedCount.value = totalPending
                 } else {
                     _reconnectedFailedCount.value = 0
-                    runCatching {
-                        val allContacts = contactDao.observeAll().first()
-                        for (c in allContacts) {
-                            val isGroup = c.handle.startsWith(GroupProtocol.GROUP_ID_PREFIX)
-                            val isWifi = isWifiPeerConnected(c.handle) ||
-                                (resolveNodeIdForPeer(c.handle)?.let { isWifiPeerConnected(it) } == true)
-                            if (!isGroup && !isWifi && c.connectionState == ConnectionState.DIRECT.name) {
-                                contactDao.upsert(
-                                    c.copy(
-                                        connectionState = ConnectionState.OFFLINE.name,
-                                        lastSeenLabel = "Disconnected",
-                                        hopCount = 0
-                                    )
+                }
+
+                // Always reconcile every existing non-group contact against both BT and Wi-Fi Direct
+                // so disconnecting one peer marks it OFFLINE even if another peer remains connected.
+                runCatching {
+                    val allContacts = contactDao.observeAll().first()
+                    for (c in allContacts) {
+                        val isGroup = c.handle.startsWith(GroupProtocol.GROUP_ID_PREFIX)
+                        if (isGroup) continue
+                        val handleLower = c.handle.lowercase(Locale.US)
+                        val mappedNodeId = resolveNodeIdForPeer(c.handle)
+                        val mappedBtAddr = resolveBtAddressForNode(c.handle)?.lowercase(Locale.US)
+                        val isBt = handleLower in connectedBtAddrs ||
+                            handleLower in connectedCanonicalKeys ||
+                            c.handle in connectedBtNodeIds ||
+                            (mappedNodeId != null && mappedNodeId in connectedBtNodeIds) ||
+                            (mappedBtAddr != null && mappedBtAddr in connectedBtAddrs)
+                        val isWifi = isWifiPeerConnected(c.handle) ||
+                            (mappedNodeId != null && isWifiPeerConnected(mappedNodeId))
+                        if (!isBt && !isWifi && c.connectionState == ConnectionState.DIRECT.name) {
+                            contactDao.upsert(
+                                c.copy(
+                                    connectionState = ConnectionState.OFFLINE.name,
+                                    lastSeenLabel = "Disconnected",
+                                    hopCount = 0
                                 )
-                            }
+                            )
+                        } else if ((isBt || isWifi) && c.connectionState != ConnectionState.DIRECT.name) {
+                            contactDao.upsert(
+                                c.copy(
+                                    connectionState = ConnectionState.DIRECT.name,
+                                    lastSeenLabel = "Connected now",
+                                    hopCount = 1
+                                )
+                            )
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * Updates the persisted connection state for an existing non-group peer contact across
+     * all known aliases (nodeId / Bluetooth MAC) without resurrecting deleted conversations.
+     */
+    suspend fun updatePeerConnectionState(
+        peerKey: String,
+        state: ConnectionState,
+        hopCount: Int = if (state == ConnectionState.DIRECT) 1 else 0
+    ) = withContext(ioDispatcher) {
+        if (peerKey.isBlank() || peerKey.startsWith(GroupProtocol.GROUP_ID_PREFIX)) return@withContext
+        val aliases = linkedSetOf(peerKey)
+        runCatching { resolveCanonicalPeerKey(peerKey) }.getOrNull()?.let { aliases.add(it) }
+        resolveNodeIdForPeer(peerKey)?.let { nodeId ->
+            aliases.add(nodeId)
+            resolveBtAddressForNode(nodeId)?.let { aliases.add(it) }
+        }
+        resolveBtAddressForNode(peerKey)?.let { aliases.add(it) }
+
+        val lastSeen = when (state) {
+            ConnectionState.DIRECT -> "Connected now"
+            ConnectionState.RELAYED -> if (hopCount > 0) "Via relay ($hopCount hops)" else "Via relay"
+            ConnectionState.SEARCHING -> "Connecting…"
+            ConnectionState.OFFLINE -> "Disconnected"
+        }
+        for (alias in aliases) {
+            val contact = contactDao.getById(liveContactIdFor(alias)) ?: continue
+            if (contact.handle.startsWith(GroupProtocol.GROUP_ID_PREFIX)) continue
+            if (contact.connectionState != state.name || contact.hopCount != hopCount || contact.lastSeenLabel != lastSeen) {
+                contactDao.upsert(
+                    contact.copy(
+                        connectionState = state.name,
+                        lastSeenLabel = lastSeen,
+                        hopCount = hopCount
+                    )
+                )
             }
         }
     }
